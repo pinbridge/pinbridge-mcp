@@ -490,7 +490,11 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
     )
 
     quota = (
-        QuotaClient(settings.pinbridge_base_url, app_base_url=settings.normalized_app_base_url)
+        QuotaClient(
+            settings.pinbridge_base_url,
+            app_base_url=settings.normalized_app_base_url,
+            workspace_of=service.workspace_id,
+        )
         if settings.enable_quota
         else None
     )
@@ -957,7 +961,11 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
 
     @tool(READ, "Get billing status")
     async def get_billing_status() -> dict:
-        """Return the workspace's plan, monthly publish quota, usage and feature flags.
+        """Return the plan, monthly publish quota, usage and feature flags.
+
+        Quota, usage and limits are shared by every workspace of the organization;
+        by_workspace splits this month's pins, Pinterest accounts and API keys per
+        workspace when there are several.
 
         Use before a large create_pins_batch or after quota_exceeded to see how
         many publishes remain, and to check plan features before upload_asset
@@ -969,7 +977,7 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         Returns plan, billing_status, quota_calls_monthly, calls_used,
         quota_reset_at, quota_exhausted, credits_remaining, storage_used_bytes /
         storage_quota_bytes, pinterest_accounts_limit, uploaded_media_assets,
-        bulk_imports. Never fails for a valid key.
+        bulk_imports, by_workspace. Never fails for a valid key.
         """
         return await guarded(service.get_billing_status)
 

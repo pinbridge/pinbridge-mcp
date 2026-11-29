@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
+
+from .links import with_workspace
 
 logger = logging.getLogger(__name__)
 
@@ -32,10 +35,13 @@ class QuotaClient:
         timeout: float = 5.0,
         *,
         app_base_url: str = "https://app.pinbridge.io",
+        workspace_of: Callable[[str], Awaitable[str | None]] | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._app_base_url = app_base_url.rstrip("/")
         self._timeout = timeout
+        # The key's workspace, for the link this client builds itself.
+        self._workspace_of = workspace_of
 
     def _headers(self, api_key: str) -> dict[str, str]:
         return {
@@ -44,7 +50,7 @@ class QuotaClient:
             "Content-Type": "application/json",
         }
 
-    def _exhausted_message(self, data: dict[str, Any]) -> str:
+    async def _exhausted_message(self, api_key: str, data: dict[str, Any]) -> str:
         upgrade = data.get("upgrade")
         if isinstance(upgrade, dict) and upgrade.get("message"):
             text = str(upgrade["message"])
@@ -55,10 +61,13 @@ class QuotaClient:
         used = data.get("requests_used", "?")
         limit = data.get("requests_limit", "?")
         resets_at = data.get("resets_at", "?")
+        workspace_id = await self._workspace_of(api_key) if self._workspace_of else None
+        link = with_workspace(
+            f"{self._app_base_url}/pricing?upgrade=assistant_requests_weekly", workspace_id
+        )
         return (
             f"This workspace has used all {used}/{limit} assistant requests in its plan "
-            f"this week. Upgrade for more: {self._app_base_url}/pricing?"
-            f"upgrade=assistant_requests_weekly. Or wait until the count resets on "
+            f"this week. Upgrade for more: {link}. Or wait until the count resets on "
             f"Monday {resets_at}."
         )
 
@@ -78,7 +87,7 @@ class QuotaClient:
             if resp.status_code == 200:
                 data: dict[str, Any] = resp.json()
                 if data.get("quota_exhausted"):
-                    return False, self._exhausted_message(data)
+                    return False, await self._exhausted_message(api_key, data)
             else:
                 logger.warning("mcp_quota_check_unexpected_status status=%s", resp.status_code)
         except Exception as exc:
