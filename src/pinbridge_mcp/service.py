@@ -34,6 +34,16 @@ from .auth import get_current_api_key
 from .config import Settings
 from .links import active_workspace_id, with_workspace
 
+# Names the workspace a call runs in, for a key that reaches several (an organization key).
+WORKSPACE_HEADER = "PinBridge-Workspace"
+WORKSPACE_REQUIRED = "workspace_required"
+WORKSPACE_REQUIRED_FIX = (
+    "This PinBridge connection reaches every workspace of the organization, and this call "
+    "belongs to one of them. Call list_workspaces, pick the workspace (for media, the one "
+    "of the Pinterest account you will publish to), and call again with its id as "
+    "workspace_id."
+)
+
 logger = logging.getLogger(__name__)
 
 _MAX_ASSET_BYTES = 200 * 1024 * 1024
@@ -408,8 +418,19 @@ class PinBridgeService:
         return api_key
 
     @asynccontextmanager
-    async def client(self, *, timeout: float | None = None, api_key: str | None = None) -> Any:
+    async def client(
+        self,
+        *,
+        timeout: float | None = None,
+        api_key: str | None = None,
+        workspace_id: str | None = None,
+    ) -> Any:
+        """An SDK client for the caller's key. ``workspace_id`` runs the calls in that
+        workspace (the ``PinBridge-Workspace`` header): an organization key needs it for
+        calls that name no Pinterest account, pin or schedule."""
         options: dict[str, Any] = {"timeout": timeout} if timeout is not None else {}
+        if workspace_id:
+            options["headers"] = {WORKSPACE_HEADER: workspace_id}
         client = self._client_factory(
             base_url=self.settings.pinbridge_base_url,
             api_key=api_key or self.resolve_api_key(),
@@ -467,6 +488,41 @@ class PinBridgeService:
         return found
 
     # ------------------------------------------------------------------ accounts / boards
+
+    async def list_workspaces(self) -> dict[str, Any]:
+        """The workspaces this key reaches: one for a workspace key, every open workspace
+        of the organization for an organization key (``scope`` ``organization``)."""
+        try:
+            async with self.client() as client:
+                response = await client.request("GET", "/v1/workspaces")
+        except NotFoundError:
+            # The list is not released to this organization: it has one workspace.
+            return {
+                "scope": "workspace",
+                "organization": None,
+                "active_workspace_id": None,
+                "workspaces": [],
+                "note": "This connection works in one workspace; no workspace_id is needed.",
+            }
+        payload = response.json()
+        workspaces = [
+            {
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "environment": item.get("environment"),
+                "is_active": item.get("is_active"),
+                "pinterest_accounts": item.get("pinterest_accounts"),
+                "pins_this_month": item.get("pins_this_month"),
+            }
+            for item in payload.get("workspaces") or []
+            if isinstance(item, Mapping)
+        ]
+        return {
+            "scope": payload.get("scope"),
+            "organization": payload.get("organization"),
+            "active_workspace_id": payload.get("active_workspace_id"),
+            "workspaces": workspaces,
+        }
 
     async def connect_pinterest_url(self) -> str:
         """The dashboard's Get started page, which opens on the Connect Pinterest step, in
@@ -544,6 +600,7 @@ class PinBridgeService:
         file_url: str | None = None,
         content_type: str | None = None,
         asset_type: str = "image",
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         """Upload an image or video and return the asset (``id`` feeds ``asset_id``).
 
@@ -572,16 +629,18 @@ class PinBridgeService:
         if len(data) > _MAX_ASSET_BYTES:
             raise ValueError("The asset exceeds the 200 MB upload ceiling")
 
-        async with self.client() as client:
+        async with self.client(workspace_id=workspace_id) as client:
             uploader = (
                 client.assets.upload_image if asset_type == "image" else client.assets.upload_video
             )
             asset = await uploader(data, filename=filename, content_type=content_type)
         return _dump(asset)
 
-    async def delete_asset(self, asset_id: str, *, confirm: bool = False) -> dict[str, Any]:
+    async def delete_asset(
+        self, asset_id: str, *, confirm: bool = False, workspace_id: str | None = None
+    ) -> dict[str, Any]:
         """Delete an uploaded asset; without ``confirm`` the API refuses one pins still use."""
-        async with self.client() as client:
+        async with self.client(workspace_id=workspace_id) as client:
             outcome = await client.assets.delete(asset_id, confirm=confirm)
         return {"asset_id": asset_id, **_dump(outcome)}
 
@@ -596,6 +655,7 @@ class PinBridgeService:
         sort: str = "updated",
         limit: int = 20,
         offset: int = 0,
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         params = _clean(
             {
@@ -608,7 +668,7 @@ class PinBridgeService:
             }
         )
         try:
-            async with self.client() as client:
+            async with self.client(workspace_id=workspace_id) as client:
                 response = await client.request("GET", "/v1/templates", params=params)
         except NotFoundError as exc:
             if _templates_not_available(exc):
@@ -619,11 +679,16 @@ class PinBridgeService:
         return page
 
     async def get_template(
-        self, template_id: str, *, gallery: bool = False, detail: str = "inputs"
+        self,
+        template_id: str,
+        *,
+        gallery: bool = False,
+        detail: str = "inputs",
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         params = {"gallery": "true"} if gallery else None
         try:
-            async with self.client() as client:
+            async with self.client(workspace_id=workspace_id) as client:
                 response = await client.request(
                     "GET",
                     "/v1/templates/{template_id}",
@@ -1096,8 +1161,8 @@ class PinBridgeService:
             response = await client.request("GET", "/v1/activity-logs", params=params)
         return response.json()
 
-    async def list_webhooks(self) -> list[dict[str, Any]]:
-        async with self.client() as client:
+    async def list_webhooks(self, *, workspace_id: str | None = None) -> list[dict[str, Any]]:
+        async with self.client(workspace_id=workspace_id) as client:
             webhooks = await client.webhooks.list()
         return [_dump(webhook) for webhook in webhooks]
 
@@ -1108,9 +1173,10 @@ class PinBridgeService:
         secret: str,
         events: list[str] | None = None,
         is_enabled: bool = True,
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         payload = _clean({"url": url, "secret": secret, "events": events, "is_enabled": is_enabled})
-        async with self.client() as client:
+        async with self.client(workspace_id=workspace_id) as client:
             webhook = await client.webhooks.create(payload)
         return _dump(webhook)
 
@@ -1122,18 +1188,21 @@ class PinBridgeService:
         secret: str | None = None,
         events: list[str] | None = None,
         is_enabled: bool | None = None,
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         payload = _clean({"url": url, "secret": secret, "events": events, "is_enabled": is_enabled})
         if not payload:
             raise ValueError(
                 "update_webhook needs at least one of url, secret, events or is_enabled."
             )
-        async with self.client() as client:
+        async with self.client(workspace_id=workspace_id) as client:
             webhook = await client.webhooks.update(webhook_id, payload)
         return _dump(webhook)
 
-    async def delete_webhook(self, webhook_id: str) -> dict[str, Any]:
-        async with self.client() as client:
+    async def delete_webhook(
+        self, webhook_id: str, *, workspace_id: str | None = None
+    ) -> dict[str, Any]:
+        async with self.client(workspace_id=workspace_id) as client:
             await client.webhooks.delete(webhook_id)
         return {"deleted": True, "webhook_id": webhook_id}
 
@@ -1418,6 +1487,9 @@ class PinBridgeService:
             retry_after = envelope.get("retry_after_seconds")
             if retry_after is not None:
                 text += f" Retry after {retry_after}s."
+            if code == WORKSPACE_REQUIRED:
+                # The API's fix speaks of headers; the assistant has a tool argument.
+                remediation = WORKSPACE_REQUIRED_FIX
             if remediation:
                 text += f" Fix: {remediation}"
             # Upgrade and connect links are for the person: make sure the text the

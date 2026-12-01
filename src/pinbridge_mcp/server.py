@@ -118,6 +118,17 @@ ScheduleId = Annotated[
     str, Field(description="UUID of the schedule, from list_schedules or create_schedule.")
 ]
 WebhookId = Annotated[str, Field(description="UUID of the webhook, from list_webhooks.")]
+# Only a connection to every workspace of an organization needs it (an organization key).
+WorkspaceId = Annotated[
+    str | None,
+    Field(
+        description=(
+            "UUID of the workspace to run in, from list_workspaces. Only needed when this "
+            "connection reaches several workspaces; for media, use the workspace_id of the "
+            "Pinterest account the pin goes to (list_pinterest_accounts shows it)."
+        )
+    ),
+]
 Limit = Annotated[int, Field(description="Page size, 1-200.", ge=1, le=200)]
 Offset = Annotated[
     int,
@@ -621,6 +632,26 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         """
         return await guarded(service.list_pinterest_accounts)
 
+    @tool(READ, "List workspaces")
+    async def list_workspaces() -> dict:
+        """List the PinBridge workspaces this connection reaches.
+
+        Use when a call fails with workspace_required, or before upload_asset,
+        the template tools or the webhook tools when the connection reaches
+        several workspaces. Pinterest accounts, pins and schedules already
+        carry their workspace_id, and calls that name them need no workspace.
+
+        Returns scope ("organization" when the connection reaches every
+        workspace of the organization, else "workspace"), organization {id,
+        name}, active_workspace_id (null across the organization) and
+        workspaces, each with id (the workspace_id), name, environment
+        (production or sandbox), is_active, pinterest_accounts and
+        pins_this_month. An empty workspaces list with a note means the
+        connection works in one workspace and no workspace_id is needed. Never
+        fails for a valid key.
+        """
+        return await guarded(service.list_workspaces)
+
     @tool(READ, "List boards")
     async def list_boards(account_id: AccountId) -> list[dict]:
         """List the boards an account can publish to.
@@ -947,7 +978,7 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         )
 
     @tool(READ, "List webhooks")
-    async def list_webhooks() -> list[dict]:
+    async def list_webhooks(workspace_id: WorkspaceId = None) -> list[dict]:
         """List every webhook endpoint registered in this workspace.
 
         Use before create_webhook to avoid registering the same URL twice, or
@@ -957,7 +988,7 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         list means none are registered. Secrets are never returned. Never fails
         for a valid key.
         """
-        return await guarded(service.list_webhooks)
+        return await guarded(lambda: service.list_webhooks(workspace_id=workspace_id))
 
     @tool(READ, "Get billing status")
     async def get_billing_status() -> dict:
@@ -1107,6 +1138,7 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         ] = "updated",
         limit: Limit = 20,
         offset: Offset = 0,
+        workspace_id: WorkspaceId = None,
     ) -> TemplateListPage:
         """List the pin templates this workspace can draw pins from: its own and the gallery.
 
@@ -1127,7 +1159,13 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         """
         page = await guarded(
             lambda: service.list_templates(
-                source=source, niche=niche, q=q, sort=sort, limit=limit, offset=offset
+                source=source,
+                niche=niche,
+                q=q,
+                sort=sort,
+                limit=limit,
+                offset=offset,
+                workspace_id=workspace_id,
             )
         )
         return TemplateListPage.model_validate(page)
@@ -1153,6 +1191,7 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
                 )
             ),
         ] = "inputs",
+        workspace_id: WorkspaceId = None,
     ) -> dict:
         """Read one pin template: the size it draws at and the inputs each pin takes.
 
@@ -1173,7 +1212,9 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         workspace.
         """
         return await guarded(
-            lambda: service.get_template(template_id, gallery=gallery, detail=detail)
+            lambda: service.get_template(
+                template_id, gallery=gallery, detail=detail, workspace_id=workspace_id
+            )
         )
 
     if not settings.enable_write_tools:
@@ -1213,6 +1254,7 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         asset_type: Annotated[
             Literal["image", "video"], Field(description="Kind of media being uploaded.")
         ] = "image",
+        workspace_id: WorkspaceId = None,
     ) -> dict:
         """Upload an image or video to PinBridge and get an asset_id for create_pin.
 
@@ -1240,6 +1282,7 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
                 file_url=file.download_url if file else None,
                 content_type=content_type or (file.mime_type if file else None),
                 asset_type=asset_type,
+                workspace_id=workspace_id,
             )
         )
 
@@ -1257,6 +1300,7 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
                 )
             ),
         ] = False,
+        workspace_id: WorkspaceId = None,
     ) -> dict:
         """Delete an uploaded image or video from PinBridge storage. Irreversible; confirm first.
 
@@ -1272,7 +1316,9 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         Fails with not_found for an unknown id and insufficient_scope without
         the destructive scope.
         """
-        return await guarded(lambda: service.delete_asset(asset_id, confirm=confirm))
+        return await guarded(
+            lambda: service.delete_asset(asset_id, confirm=confirm, workspace_id=workspace_id)
+        )
 
     @tool(WRITE_NON_IDEMPOTENT, "Publish pin")
     async def create_pin(
@@ -1759,6 +1805,7 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         is_enabled: Annotated[
             bool, Field(description="false registers the endpoint without sending deliveries yet.")
         ] = True,
+        workspace_id: WorkspaceId = None,
     ) -> dict:
         """Register an endpoint PinBridge calls when a pin publishes or fails.
 
@@ -1773,7 +1820,11 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         """
         return await guarded(
             lambda: service.create_webhook(
-                url=url, secret=secret, events=events, is_enabled=is_enabled
+                url=url,
+                secret=secret,
+                events=events,
+                is_enabled=is_enabled,
+                workspace_id=workspace_id,
             )
         )
 
@@ -1791,6 +1842,7 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         is_enabled: Annotated[
             bool | None, Field(description="false pauses deliveries, true resumes them.")
         ] = None,
+        workspace_id: WorkspaceId = None,
     ) -> dict:
         """Change a PinBridge webhook's URL, secret, events or enabled flag.
 
@@ -1807,12 +1859,17 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         """
         return await guarded(
             lambda: service.update_webhook(
-                webhook_id, url=url, secret=secret, events=events, is_enabled=is_enabled
+                webhook_id,
+                url=url,
+                secret=secret,
+                events=events,
+                is_enabled=is_enabled,
+                workspace_id=workspace_id,
             )
         )
 
     @tool(DESTRUCTIVE_LOCAL, "Delete webhook")
-    async def delete_webhook(webhook_id: WebhookId) -> dict:
+    async def delete_webhook(webhook_id: WebhookId, workspace_id: WorkspaceId = None) -> dict:
         """Delete a webhook endpoint; deliveries stop immediately. Irreversible.
 
         Use when the endpoint is retired. To pause temporarily use
@@ -1821,6 +1878,6 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         Returns {"deleted": true, "webhook_id": "<id>"}. Fails with not_found
         for an unknown id and insufficient_scope without the destructive scope.
         """
-        return await guarded(lambda: service.delete_webhook(webhook_id))
+        return await guarded(lambda: service.delete_webhook(webhook_id, workspace_id=workspace_id))
 
     return mcp

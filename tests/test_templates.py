@@ -412,6 +412,7 @@ def test_list_templates_tool_returns_a_page(monkeypatch) -> None:
             "sort": "updated",
             "limit": 20,
             "offset": 0,
+            "workspace_id": None,
         }
         return {
             "items": [{"id": TEMPLATE_ID}],
