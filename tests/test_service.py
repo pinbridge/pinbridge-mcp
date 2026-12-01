@@ -1420,3 +1420,84 @@ def test_the_quota_fallback_link_names_the_workspace() -> None:
     )
     assert "https://app.example/pricing?upgrade=assistant_requests_weekly." in plain
     assert from_api == "From the API."
+
+
+# ------------------------------------------------------------------ organization keys (DEV-1072)
+
+
+def _headers_sent() -> list[dict | None]:
+    return [client.kwargs.get("headers") for client in _FakeClient.instances]
+
+
+def test_workspace_id_runs_the_call_in_that_workspace() -> None:
+    service = _service()
+    _FakeClient.instances.clear()
+
+    async def run() -> None:
+        await service.list_webhooks(workspace_id=WORKSPACE_B)
+        await service.upload_asset(
+            filename="a.png",
+            content_base64=base64.b64encode(b"png").decode(),
+            workspace_id=WORKSPACE_A,
+        )
+        await service.delete_asset("asset_1", workspace_id=WORKSPACE_A)
+        await service.create_webhook(
+            url="https://example.com/h", secret="s" * 16, workspace_id=WORKSPACE_B
+        )
+        await service.delete_webhook("webhook_1", workspace_id=WORKSPACE_B)
+        # Without it nothing changes: a workspace key never sends the header.
+        await service.list_webhooks()
+
+    asyncio.run(run())
+    assert _headers_sent() == [
+        {"PinBridge-Workspace": WORKSPACE_B},
+        {"PinBridge-Workspace": WORKSPACE_A},
+        {"PinBridge-Workspace": WORKSPACE_A},
+        {"PinBridge-Workspace": WORKSPACE_B},
+        {"PinBridge-Workspace": WORKSPACE_B},
+        None,
+    ]
+
+
+def test_list_workspaces_for_an_organization_key_and_a_workspace_key() -> None:
+    service = _service()
+    _FakeClient.instances.clear()
+    _FakeClient.workspaces = {
+        **_workspace_list(None, WORKSPACE_A, WORKSPACE_B),
+        "scope": "organization",
+        "production": {"used": 2, "limit": 5, "remaining": 3},
+    }
+    try:
+        listed = asyncio.run(service.list_workspaces())
+    finally:
+        _FakeClient.workspaces = None
+    assert listed["scope"] == "organization"
+    assert listed["organization"] == {"id": "org_1", "name": "Acme"}
+    assert listed["active_workspace_id"] is None
+    assert [item["id"] for item in listed["workspaces"]] == [WORKSPACE_A, WORKSPACE_B]
+    assert "production" not in listed
+
+    # The list not released to the organization (404): one workspace, nothing to pass.
+    single = asyncio.run(service.list_workspaces())
+    assert single["workspaces"] == []
+    assert "no workspace_id is needed" in single["note"]
+
+
+def test_workspace_required_tells_the_assistant_which_argument_to_pass() -> None:
+    error = APIError(
+        status_code=400,
+        message="This organization API key needs a workspace for this request.",
+        code=None,
+        details={
+            "error": {
+                "code": "workspace_required",
+                "message": "This organization API key needs a workspace for this request.",
+                "remediation": "Send the PinBridge-Workspace header with the id of one of ...",
+            }
+        },
+    )
+    text = PinBridgeService.format_error(error)
+    assert text.startswith("PinBridge API error (400) [workspace_required]:")
+    assert "Call list_workspaces" in text
+    assert "workspace_id" in text
+    assert "header" not in text

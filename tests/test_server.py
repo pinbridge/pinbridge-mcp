@@ -16,6 +16,7 @@ from pinbridge_mcp.server import create_mcp_server
 READ_ONLY_TOOLS = {
     "server_info",
     "list_pinterest_accounts",
+    "list_workspaces",
     "list_boards",
     "check_board_access",
     "list_related_terms",
@@ -614,3 +615,24 @@ def test_write_tools_take_ai_disclosures_with_pinterest_values(monkeypatch) -> N
 
     with pytest.raises(ToolError):
         asyncio.run(mcp.call_tool("create_pin", {**pin, "ai_disclosures": ["MADE_WITH_AI"]}))
+
+
+def test_tools_that_name_no_account_pin_or_schedule_take_a_workspace() -> None:
+    # An organization key needs a workspace for these (DEV-1072); nothing else takes one.
+    tools = _tools(enable_write_tools=True)
+    takes_workspace = {
+        name for name, tool in tools.items() if "workspace_id" in tool.inputSchema["properties"]
+    }
+    assert takes_workspace == {
+        "list_templates",
+        "get_template",
+        "upload_asset",
+        "delete_asset",
+        "list_webhooks",
+        "create_webhook",
+        "update_webhook",
+        "delete_webhook",
+    }
+    for name in takes_workspace:
+        assert "workspace_id" not in tools[name].inputSchema.get("required", []), name
+    assert tools["list_workspaces"].inputSchema["properties"] == {}
