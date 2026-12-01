@@ -11,9 +11,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import ipaddress
+import logging
 import socket
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -29,6 +32,9 @@ from pinbridge_sdk.errors import APIError, AuthenticationError, NotFoundError, P
 from . import __version__
 from .auth import get_current_api_key
 from .config import Settings
+from .links import active_workspace_id, with_workspace
+
+logger = logging.getLogger(__name__)
 
 _MAX_ASSET_BYTES = 200 * 1024 * 1024
 _ASSET_FETCH_TIMEOUT_SECONDS = 60.0
@@ -51,6 +57,13 @@ _RENDER_BUSY_MAX_WAIT_SECONDS = 60
 # Indirections so tests can drive the batch's clock and waits.
 _clock = time.monotonic
 _sleep = asyncio.sleep
+# Which workspace each API key works in, for dashboard links. A key's workspace
+# never changes (a workspace moved to another organization keeps its id), so an answer is
+# kept while the process runs, for this many keys. No answer (the workspace list is not
+# released to the organization yet, an organization key, a failure) is asked again after
+# _WORKSPACE_RETRY_SECONDS.
+_WORKSPACE_CACHE_SIZE = 1024
+_WORKSPACE_RETRY_SECONDS = 300.0
 TEMPLATES_NOT_AVAILABLE = (
     "PinBridge API error (404) [templates_not_available]: Pin templates are not turned on "
     "for this workspace yet. Fix: make the pin from an image instead (image_url or asset_id)."
@@ -382,6 +395,8 @@ class PinBridgeService:
     ) -> None:
         self.settings = settings
         self._client_factory = client_factory
+        # sha256 of the key -> (workspace id or None, when a None may be asked again).
+        self._workspace_ids: OrderedDict[str, tuple[str | None, float]] = OrderedDict()
 
     def resolve_api_key(self) -> str:
         api_key = get_current_api_key() or self.settings.pinbridge_api_key
@@ -393,11 +408,11 @@ class PinBridgeService:
         return api_key
 
     @asynccontextmanager
-    async def client(self, *, timeout: float | None = None) -> Any:
+    async def client(self, *, timeout: float | None = None, api_key: str | None = None) -> Any:
         options: dict[str, Any] = {"timeout": timeout} if timeout is not None else {}
         client = self._client_factory(
             base_url=self.settings.pinbridge_base_url,
-            api_key=self.resolve_api_key(),
+            api_key=api_key or self.resolve_api_key(),
             user_agent=f"pinbridge-mcp/{__version__}",
             **options,
         )
@@ -421,17 +436,49 @@ class PinBridgeService:
             "requires_pinbridge_api": ">=1.34",
         }
 
+    async def workspace_id(self, api_key: str | None = None) -> str | None:
+        """The workspace the API key works in, or None when the API does not say.
+
+        Read once from ``GET /v1/workspaces`` and kept per key. A 404 (the list is not
+        released to the organization), a key that reaches several workspaces, or any
+        failure gives None, and links then open the dashboard as before. Never raises.
+        """
+        try:
+            key = api_key or self.resolve_api_key()
+        except RuntimeError:
+            return None
+        cache_key = hashlib.sha256(key.encode()).hexdigest()
+        now = _clock()
+        cached = self._workspace_ids.get(cache_key)
+        if cached is not None and (cached[0] is not None or now < cached[1]):
+            self._workspace_ids.move_to_end(cache_key)
+            return cached[0]
+        found: str | None = None
+        try:
+            async with self.client(api_key=key) as client:
+                response = await client.request("GET", "/v1/workspaces")
+            found = active_workspace_id(response.json())
+        except Exception as exc:  # noqa: BLE001 - a link without a workspace still works
+            logger.info("workspace_lookup_skipped error=%s", type(exc).__name__)
+        self._workspace_ids[cache_key] = (found, now + _WORKSPACE_RETRY_SECONDS)
+        self._workspace_ids.move_to_end(cache_key)
+        while len(self._workspace_ids) > _WORKSPACE_CACHE_SIZE:
+            self._workspace_ids.popitem(last=False)
+        return found
+
     # ------------------------------------------------------------------ accounts / boards
 
-    def connect_pinterest_url(self) -> str:
-        """The dashboard's Get started page, which opens on the Connect Pinterest step."""
-        return f"{self.settings.normalized_app_base_url}/app?section=get-started&from=assistant"
+    async def connect_pinterest_url(self) -> str:
+        """The dashboard's Get started page, which opens on the Connect Pinterest step, in
+        the key's workspace."""
+        url = f"{self.settings.normalized_app_base_url}/app?section=get-started&from=assistant"
+        return with_workspace(url, await self.workspace_id())
 
     async def list_pinterest_accounts(self) -> dict[str, Any]:
         async with self.client() as client:
             accounts = await client.pinterest.list_accounts()
         items = [_dump(account) for account in accounts]
-        connect_url = self.connect_pinterest_url()
+        connect_url = await self.connect_pinterest_url()
         return {
             "items": items,
             "connect_url": connect_url,
@@ -1091,9 +1138,11 @@ class PinBridgeService:
         return {"deleted": True, "webhook_id": webhook_id}
 
     async def get_billing_status(self) -> dict[str, Any]:
+        # Raw rather than client.billing.status(): the SDK model drops fields it does not
+        # know, such as by_workspace, the per-workspace share of the organization's figures.
         async with self.client() as client:
-            status = await client.billing.status()
-        return _dump(status)
+            response = await client.request("GET", "/v1/billing/status")
+        return response.json()
 
     async def get_rate_meter(self, account_id: str) -> dict[str, Any]:
         async with self.client() as client:

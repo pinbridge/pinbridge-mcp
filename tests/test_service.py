@@ -4,10 +4,13 @@ import asyncio
 import base64
 
 import pytest
-from pinbridge_sdk.errors import APIError, AuthenticationError
+from pinbridge_sdk.errors import APIError, AuthenticationError, NotFoundError
 
+from pinbridge_mcp import service as service_module
 from pinbridge_mcp.auth import bind_current_api_key, reset_current_api_key
 from pinbridge_mcp.config import Settings
+from pinbridge_mcp.links import active_workspace_id, with_workspace
+from pinbridge_mcp.quota import QuotaClient
 from pinbridge_mcp.service import PIN_SUMMARY_FIELDS, PinBridgeService
 
 
@@ -159,10 +162,16 @@ class _FakeSchedules:
         self.deleted.append(schedule_id)
 
 
+WORKSPACE_A = "0b7e6c1a-5f0e-4a43-9d2c-6b1f4e8d2a11"
+WORKSPACE_B = "6d2f9a40-1c3e-4b7a-8e55-2a9c0f7b3d22"
+
+
 class _FakeClient:
     """Records every raw request so tests can assert paths, params and bodies."""
 
     instances: list[_FakeClient] = []
+    # What GET /v1/workspaces answers: a payload, an exception to raise, or None for 404.
+    workspaces: dict | Exception | None = None
 
     def __init__(self, *args, **kwargs) -> None:
         self.kwargs = kwargs
@@ -181,6 +190,26 @@ class _FakeClient:
 
     async def request(self, method: str, path: str, **kwargs) -> _FakeResponse:
         self.requests.append({"method": method, "path": path, **kwargs})
+        if path == "/v1/workspaces":
+            # Unset: an API without the workspace list (404), like most organizations today.
+            answer = _FakeClient.workspaces
+            if answer is None:
+                raise NotFoundError(status_code=404, message="Not Found")
+            if isinstance(answer, Exception):
+                raise answer
+            return _FakeResponse(answer)
+        if path == "/v1/billing/status":
+            return _FakeResponse(
+                {
+                    "plan": "growth",
+                    "calls_used": 190,
+                    "quota_calls_monthly": 5000,
+                    "by_workspace": [
+                        {"workspace_id": WORKSPACE_A, "name": "Shop", "pins_used": 150},
+                        {"workspace_id": WORKSPACE_B, "name": "Blog", "pins_used": 40},
+                    ],
+                }
+            )
         if path == "/v1/activity-logs":
             return _FakeResponse(
                 {"items": [{"id": "log_1", **(kwargs.get("params") or {})}], "next_cursor": None}
@@ -238,6 +267,13 @@ class _FakeClient:
                 {"publishable": True, "status": "ok", **(kwargs.get("params") or {})}
             )
         raise AssertionError(f"Unexpected request: {method} {path}")
+
+
+@pytest.fixture(autouse=True)
+def _no_workspace_list():
+    _FakeClient.workspaces = None
+    yield
+    _FakeClient.workspaces = None
 
 
 def _service() -> PinBridgeService:
@@ -1212,3 +1248,175 @@ def test_get_pin_returns_the_api_json() -> None:
         assert _last_request()["path_params"] == {"pin_id": "pin_9"}
 
     asyncio.run(run())
+
+
+# ------------------------------------------------------------------ workspace links
+
+
+def _workspace_list(active: str | None, *ids: str) -> dict:
+    return {
+        "organization": {"id": "org_1", "name": "Acme"},
+        "active_workspace_id": active,
+        "workspaces": [
+            {"id": workspace, "name": workspace[:4], "is_active": workspace == active}
+            for workspace in ids
+        ],
+    }
+
+
+def _workspace_lookups() -> int:
+    return sum(
+        1
+        for client in _FakeClient.instances
+        for request in client.requests
+        if request["path"] == "/v1/workspaces"
+    )
+
+
+def test_with_workspace_keeps_the_query_and_replaces_an_old_workspace() -> None:
+    base = "https://app.example/app?section=get-started&from=assistant"
+    assert with_workspace(base, None) == base
+    assert with_workspace(base, WORKSPACE_A) == f"{base}&workspace={WORKSPACE_A}"
+    assert (
+        with_workspace(f"{base}&workspace={WORKSPACE_B}", WORKSPACE_A)
+        == f"{base}&workspace={WORKSPACE_A}"
+    )
+    assert with_workspace("https://app.example/pricing", WORKSPACE_A) == (
+        f"https://app.example/pricing?workspace={WORKSPACE_A}"
+    )
+
+
+def test_active_workspace_id_reads_the_key_workspace_only() -> None:
+    assert active_workspace_id(_workspace_list(WORKSPACE_A, WORKSPACE_A)) == WORKSPACE_A
+    # Older answers without active_workspace_id: the item marked active.
+    listed = _workspace_list(WORKSPACE_B, WORKSPACE_A, WORKSPACE_B)
+    del listed["active_workspace_id"]
+    assert active_workspace_id(listed) == WORKSPACE_B
+    # An organization key reaches every workspace and none is active.
+    assert active_workspace_id(_workspace_list(None, WORKSPACE_A, WORKSPACE_B)) is None
+    assert active_workspace_id({"active_workspace_id": "not-a-uuid"}) is None
+    assert active_workspace_id(["unexpected"]) is None
+
+
+def test_connect_url_opens_the_key_workspace() -> None:
+    service = PinBridgeService(
+        Settings(pinbridge_api_key="pb_local_key", app_base_url="https://app.example"),
+        client_factory=_FakeClient,
+    )
+    _FakeClient.instances.clear()
+    _FakeClient.workspaces = _workspace_list(WORKSPACE_A, WORKSPACE_A, WORKSPACE_B)
+
+    result = asyncio.run(service.list_pinterest_accounts())
+
+    assert result["connect_url"] == (
+        f"https://app.example/app?section=get-started&from=assistant&workspace={WORKSPACE_A}"
+    )
+    _FakeClient.workspaces = None
+
+
+def test_connect_url_without_a_workspace_list_stays_as_before() -> None:
+    service = PinBridgeService(
+        Settings(pinbridge_api_key="pb_local_key", app_base_url="https://app.example"),
+        client_factory=_FakeClient,
+    )
+    _FakeClient.instances.clear()
+    for answer in (None, AuthenticationError(status_code=401, message="Invalid API key")):
+        _FakeClient.workspaces = answer
+        service._workspace_ids.clear()
+        result = asyncio.run(service.list_pinterest_accounts())
+        assert result["connect_url"] == (
+            "https://app.example/app?section=get-started&from=assistant"
+        )
+    # An organization key: no single workspace to name.
+    _FakeClient.workspaces = _workspace_list(None, WORKSPACE_A, WORKSPACE_B)
+    service._workspace_ids.clear()
+    assert asyncio.run(service.connect_pinterest_url()).endswith("from=assistant")
+
+
+def test_the_workspace_is_looked_up_once_per_key(monkeypatch) -> None:
+    service = _service()
+    _FakeClient.workspaces = _workspace_list(WORKSPACE_A, WORKSPACE_A)
+
+    async def run() -> None:
+        assert await service.workspace_id() == WORKSPACE_A
+        assert await service.workspace_id() == WORKSPACE_A
+        await service.list_pinterest_accounts()
+        assert _workspace_lookups() == 1
+        # Another key asks for its own.
+        _FakeClient.workspaces = _workspace_list(WORKSPACE_B, WORKSPACE_B)
+        token = bind_current_api_key("pb_other_key")
+        try:
+            assert await service.workspace_id() == WORKSPACE_B
+        finally:
+            reset_current_api_key(token)
+        assert _workspace_lookups() == 2
+        assert await service.workspace_id() == WORKSPACE_A
+
+    asyncio.run(run())
+    # The plaintext key is never a cache key.
+    assert all("pb_" not in key for key in service._workspace_ids)
+
+
+def test_a_missing_workspace_is_asked_again_later(monkeypatch) -> None:
+    service = _service()
+    now = [1000.0]
+    monkeypatch.setattr(service_module, "_clock", lambda: now[0])
+
+    async def run() -> None:
+        assert await service.workspace_id() is None
+        assert await service.workspace_id() is None
+        assert _workspace_lookups() == 1
+        # The organization gets the workspace list released; the next ask after the
+        # retry window finds the workspace.
+        _FakeClient.workspaces = _workspace_list(WORKSPACE_A, WORKSPACE_A)
+        now[0] += service_module._WORKSPACE_RETRY_SECONDS + 1
+        assert await service.workspace_id() == WORKSPACE_A
+        assert _workspace_lookups() == 2
+
+    asyncio.run(run())
+
+
+def test_the_workspace_cache_holds_a_bounded_number_of_keys(monkeypatch) -> None:
+    service = _service()
+    monkeypatch.setattr(service_module, "_WORKSPACE_CACHE_SIZE", 2)
+    _FakeClient.workspaces = _workspace_list(WORKSPACE_A, WORKSPACE_A)
+
+    async def run() -> None:
+        for key in ("pb_one", "pb_two", "pb_three"):
+            assert await service.workspace_id(key) == WORKSPACE_A
+
+    asyncio.run(run())
+    assert len(service._workspace_ids) == 2
+
+
+def test_billing_status_keeps_the_per_workspace_breakdown() -> None:
+    service = _service()
+
+    result = asyncio.run(service.get_billing_status())
+
+    assert _last_request() == {"method": "GET", "path": "/v1/billing/status"}
+    assert result["calls_used"] == 190
+    assert [row["workspace_id"] for row in result["by_workspace"]] == [WORKSPACE_A, WORKSPACE_B]
+
+
+def test_the_quota_fallback_link_names_the_workspace() -> None:
+    async def workspace_of(api_key: str) -> str | None:
+        return WORKSPACE_A if api_key == "pb_key" else None
+
+    quota = QuotaClient(
+        "https://api.example", app_base_url="https://app.example", workspace_of=workspace_of
+    )
+    counts = {"requests_used": 100, "requests_limit": 100, "resets_at": "2026-12-07"}
+
+    named = asyncio.run(quota._exhausted_message("pb_key", counts))
+    plain = asyncio.run(quota._exhausted_message("pb_other", counts))
+    from_api = asyncio.run(
+        quota._exhausted_message("pb_key", {"upgrade": {"message": "From the API."}})
+    )
+
+    assert (
+        f"https://app.example/pricing?upgrade=assistant_requests_weekly&workspace={WORKSPACE_A}."
+        in named
+    )
+    assert "https://app.example/pricing?upgrade=assistant_requests_weekly." in plain
+    assert from_api == "From the API."
