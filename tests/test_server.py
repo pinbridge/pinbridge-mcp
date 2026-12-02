@@ -31,8 +31,6 @@ READ_ONLY_TOOLS = {
     "get_rate_meter",
     "list_schedules",
     "get_schedule",
-    "list_templates",
-    "get_template",
 }
 WRITE_TOOLS = {
     "upload_asset",
@@ -624,8 +622,6 @@ def test_tools_that_name_no_account_pin_or_schedule_take_a_workspace() -> None:
         name for name, tool in tools.items() if "workspace_id" in tool.inputSchema["properties"]
     }
     assert takes_workspace == {
-        "list_templates",
-        "get_template",
         "upload_asset",
         "delete_asset",
         "list_webhooks",
