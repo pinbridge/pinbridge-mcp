@@ -366,63 +366,18 @@ def _tools() -> dict[str, Any]:
     return {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
 
 
-def test_tools_take_the_template_fields() -> None:
+def test_no_template_tools_or_fields_are_offered() -> None:
+    # Templates are off the MCP surface for now; the service code stays for a later return.
     tools = _tools()
+    assert "list_templates" not in tools and "get_template" not in tools
     for name in ("create_pin", "create_schedule"):
-        props = tools[name].inputSchema["properties"]
-        assert {"template_id", "template_inputs", "template_version"} <= set(props), name
-        assert "get_template" in props["template_inputs"]["description"], name
+        assert not any("template" in prop for prop in tools[name].inputSchema["properties"])
     batch = tools["create_pins_batch"].inputSchema["$defs"]["PinInput"]["properties"]
-    assert {"template_id", "template_inputs", "template_version"} <= set(batch)
-
-    listing = tools["list_templates"]
-    assert listing.annotations.readOnlyHint is True
-    assert listing.annotations.openWorldHint is False
-    assert set(listing.outputSchema["properties"]) == {
-        "items",
-        "total",
-        "limit",
-        "offset",
-        "has_more",
-    }
-    assert listing.inputSchema["properties"]["sort"]["enum"] == [
-        "updated",
-        "pins",
-        "copies",
-        "name",
-    ]
-    assert tools["get_template"].inputSchema["required"] == ["template_id"]
+    assert not any("template" in prop for prop in batch)
 
 
-def test_instructions_and_prompt_point_at_templates() -> None:
+def test_instructions_and_prompt_say_nothing_of_templates() -> None:
     mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local", enable_write_tools=True))
-    instructions = mcp.instructions or ""
-    assert "list_templates" in instructions and "template_inputs" in instructions
+    assert "template" not in (mcp.instructions or "").lower()
     rendered = asyncio.run(mcp.get_prompt("publish_pin", {}))
-    text = rendered.messages[0].content.text
-    assert "get_template" in text and "template_inputs" in text
-
-
-def test_list_templates_tool_returns_a_page(monkeypatch) -> None:
-    async def fake_list(self, **kwargs):
-        assert kwargs == {
-            "source": None,
-            "niche": ["food"],
-            "q": None,
-            "sort": "updated",
-            "limit": 20,
-            "offset": 0,
-            "workspace_id": None,
-        }
-        return {
-            "items": [{"id": TEMPLATE_ID}],
-            "total": 1,
-            "limit": 20,
-            "offset": 0,
-            "has_more": False,
-        }
-
-    monkeypatch.setattr("pinbridge_mcp.service.PinBridgeService.list_templates", fake_list)
-    mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local"))
-    _, structured = asyncio.run(mcp.call_tool("list_templates", {"niche": ["food"]}))
-    assert structured["items"] == [{"id": TEMPLATE_ID}]
+    assert "template" not in rendered.messages[0].content.text.lower()
