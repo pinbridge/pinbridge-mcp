@@ -180,6 +180,32 @@ Run the ASGI app from `pinbridge_mcp.http:create_app` (the Docker `CMD` does thi
 - treat it as a stateless edge service; scale horizontally
 - `nginx/mcp.pinbridge.io.conf` is the vhost used in production (host nginx proxying to the published container port)
 
+### Automatic deploy on merge to `main`
+
+`.github/workflows/deploy.yml` (workflow name `CI/CD`) deploys production on every push to `main`. It can also be started by hand with **Run workflow** (`workflow_dispatch`), which has a `dry_run` option that only checks the server and changes nothing.
+
+1. **Lint And Test**: Poetry install, `ruff check`, `ruff format --check` and `pytest`. The deploy waits for this job.
+2. **Deploy to arvps**: over SSH, in the production checkout `/opt/pinbridge/mcp`:
+   - stop if tracked files have uncommitted changes, or if the pushed commit is not on `origin/main`
+   - tag the running image as `pinbridge-mcp:rollback-<UTC timestamp>`
+   - `git fetch origin main`, `git checkout main`, fast-forward to the pushed commit
+   - `docker compose up -d --build mcp`
+   - poll `http://127.0.0.1:57289/healthz` on the host and `https://mcp.pinbridge.io/healthz`, 30 tries 3 seconds apart each
+   - if either check fails, put the rollback image back as `pinbridge-mcp:local` and run `docker compose up -d --no-build mcp`, then fail the job
+
+Deploys run one at a time (`concurrency` group `pinbridge-mcp-production`); a running deploy is never cancelled.
+
+Settings the workflow reads (names only, no values in the repo):
+
+| Name | Kind | Holds |
+|---|---|---|
+| `DEPLOY_HOST` | repository or environment variable | arvps hostname or IP |
+| `DEPLOY_PORT` | repository or environment variable | SSH port (defaults to 22) |
+| `DEPLOY_USER` | repository or environment variable | SSH user on arvps that owns `/opt/pinbridge/mcp` and can run Docker |
+| `DEPLOY_SSH_KEY` | environment secret (`PRODUCTION`) | private key for that user |
+
+Rolling back by hand, as before: `docker tag pinbridge-mcp:rollback-<timestamp> pinbridge-mcp:local && docker compose up -d --no-build mcp`.
+
 `server.json` is the manifest for the MCP registry (`io.pinbridge/pinbridge`).
 
 ## Safety
