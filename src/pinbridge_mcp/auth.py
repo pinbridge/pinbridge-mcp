@@ -186,8 +186,12 @@ class APIKeyPassthroughMiddleware:
             return
 
         headers = Headers(scope=scope)
+        # `or None`: docker-compose passes an unset fallback key as "", which must not
+        # count as a key (it skipped the 401 "Missing Authorization" answer).
         api_key = (
-            extract_bearer_token(headers.get("authorization")) or self.settings.pinbridge_api_key
+            extract_bearer_token(headers.get("authorization"))
+            or self.settings.pinbridge_api_key
+            or None
         )
         if api_key is None:
             response = JSONResponse(

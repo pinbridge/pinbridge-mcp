@@ -112,6 +112,7 @@ All settings are environment variables prefixed `PINBRIDGE_MCP_` (a `.env` file 
 | Variable | Default | Purpose |
 |---|---|---|
 | `PUBLIC_BASE_URL` | `http://127.0.0.1:57289` | Public origin of this server; used for host/origin checks and OAuth resource metadata |
+| `ALLOWED_ORIGINS` | `https://grok.com,https://claude.ai,https://chatgpt.com,https://chat.openai.com` | Comma-separated browser origins accepted besides `PUBLIC_BASE_URL`; any other `Origin` gets 403 `Invalid Origin header` |
 | `PINBRIDGE_BASE_URL` | `https://api.pinbridge.io` | PinBridge API to talk to |
 | `PINBRIDGE_API_KEY` | unset | Key used in `stdio` mode (HTTP mode uses the incoming bearer token) |
 | `VERIFY_INCOMING_API_KEYS` | `true` | Verify bearer tokens against the API before serving |

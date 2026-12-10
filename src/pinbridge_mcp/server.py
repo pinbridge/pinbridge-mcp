@@ -445,7 +445,7 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         json_response=True,
         transport_security=TransportSecuritySettings(
             allowed_hosts=allowed_hosts,
-            allowed_origins=[settings.normalized_public_base_url],
+            allowed_origins=settings.allowed_origin_list,
         ),
     )
 

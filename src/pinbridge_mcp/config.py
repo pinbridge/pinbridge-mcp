@@ -36,6 +36,13 @@ class Settings(BaseSettings):
     # Comma-separated tokens from the console's google-connected-apps.json. Empty = 404.
     google_connected_apps_tokens: str = ""
 
+    # Browser origins allowed to call the MCP endpoint, besides public_base_url itself.
+    # The SDK's DNS-rebinding guard answers 403 "Invalid Origin header" to any other
+    # Origin, and hosted assistants such as Grok send theirs. Comma-separated.
+    allowed_origins: str = (
+        "https://grok.com,https://claude.ai,https://chatgpt.com,https://chat.openai.com"
+    )
+
     @property
     def normalized_public_base_url(self) -> str:
         return self.public_base_url.rstrip("/")
@@ -43,6 +50,11 @@ class Settings(BaseSettings):
     @property
     def normalized_app_base_url(self) -> str:
         return self.app_base_url.rstrip("/")
+
+    @property
+    def allowed_origin_list(self) -> list[str]:
+        extra = [o.strip().rstrip("/") for o in self.allowed_origins.split(",") if o.strip()]
+        return list(dict.fromkeys([self.normalized_public_base_url, *extra]))
 
     @property
     def google_connected_apps_token_list(self) -> list[str]:
