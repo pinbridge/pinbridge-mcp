@@ -632,3 +632,150 @@ def test_tools_that_name_no_account_pin_or_schedule_take_a_workspace() -> None:
     for name in takes_workspace:
         assert "workspace_id" not in tools[name].inputSchema.get("required", []), name
     assert tools["list_workspaces"].inputSchema["properties"] == {}
+
+
+_INITIALIZE = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {"name": "probe", "version": "0"},
+    },
+}
+
+
+def _initialize(origin: str | None, **settings_kwargs: object) -> int:
+    from starlette.testclient import TestClient
+
+    from pinbridge_mcp.http import create_app
+
+    settings = Settings(
+        public_base_url="https://mcp.pinbridge.io",
+        pinbridge_api_key="pb_local",
+        verify_incoming_api_keys=False,
+        enable_quota=False,
+        **settings_kwargs,  # type: ignore[arg-type]
+    )
+    headers = {
+        "host": "mcp.pinbridge.io",
+        "accept": "application/json, text/event-stream",
+        "authorization": "Bearer pb_local",
+    }
+    if origin:
+        headers["origin"] = origin
+    with TestClient(create_app(settings), base_url="https://mcp.pinbridge.io") as client:
+        return client.post("/", json=_INITIALIZE, headers=headers).status_code
+
+
+def test_hosted_ai_clients_that_send_an_origin_can_initialize() -> None:
+    """Grok (and any client whose MCP calls carry its web origin) got 403 Invalid Origin."""
+    for origin in (
+        None,
+        "https://mcp.pinbridge.io",
+        "https://grok.com",
+        "https://claude.ai",
+        "https://chatgpt.com",
+        "https://chat.openai.com",
+    ):
+        assert _initialize(origin) == 200, origin
+
+
+def test_default_allowlist_rejects_lookalike_origins() -> None:
+    for origin in (
+        "https://grok.com.evil.com",
+        "https://evil.grok.com",
+        "http://grok.com",
+        "https://www.grok.com",
+        "null",
+    ):
+        assert _initialize(origin) == 403, origin
+
+
+def test_origin_allowlist_can_be_narrowed_by_configuration() -> None:
+    assert _initialize("https://evil.example", allowed_origins="https://grok.com") == 403
+    assert _initialize("https://grok.com", allowed_origins="https://grok.com") == 200
+
+
+def test_allowed_origins_env_parsing_drops_blanks_and_trailing_slashes(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv(
+        "PINBRIDGE_MCP_ALLOWED_ORIGINS",
+        " https://grok.com/ , , / ,   , https://chat.openai.com/// ",
+    )
+    with caplog.at_level("WARNING", logger="pinbridge_mcp.config"):
+        settings = Settings(public_base_url="https://mcp.pinbridge.io")
+        assert settings.allowed_origin_list == [
+            "https://mcp.pinbridge.io",
+            "https://grok.com",
+            "https://chat.openai.com",
+        ]
+    assert caplog.records == []
+    assert _initialize("https://grok.com") == 200
+    assert _initialize("https://chat.openai.com") == 200
+
+
+def test_narrowing_the_env_list_removes_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PINBRIDGE_MCP_ALLOWED_ORIGINS", "https://grok.com")
+    assert _initialize("https://grok.com") == 200
+    assert _initialize("https://mcp.pinbridge.io") == 200
+    for dropped in ("https://claude.ai", "https://chatgpt.com", "https://chat.openai.com"):
+        assert _initialize(dropped) == 403, dropped
+
+
+def test_invalid_allowed_origin_entries_are_skipped(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv(
+        "PINBRIDGE_MCP_ALLOWED_ORIGINS",
+        "https://grok.com, https://evil.example/phish, *, "
+        "https://*.grok.com, null, https://claude.ai/",
+    )
+    with caplog.at_level("WARNING", logger="pinbridge_mcp.config"):
+        origins = Settings(public_base_url="https://mcp.pinbridge.io").allowed_origin_list
+    assert origins == ["https://mcp.pinbridge.io", "https://grok.com", "https://claude.ai"]
+    assert [record.getMessage() for record in caplog.records] == [
+        "allowed_origin_skipped entry=https://evil.example/phish",
+        "allowed_origin_skipped entry=*",
+        "allowed_origin_skipped entry=https://*.grok.com",
+        "allowed_origin_skipped entry=null",
+    ]
+    assert _initialize("https://grok.com") == 200
+    assert _initialize("https://claude.ai") == 200
+    assert _initialize("https://evil.example") == 403
+    assert _initialize("*") == 403
+    assert _initialize("null") == 403
+
+
+def test_resolved_allowed_origins_are_logged_once_at_startup(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("INFO", logger="pinbridge_mcp.server"):
+        assert _initialize("https://chatgpt.com") == 200
+    resolved = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "pinbridge_mcp.server" and record.levelname == "INFO"
+    ]
+    assert resolved == [
+        "allowed_origins_resolved origins="
+        "https://mcp.pinbridge.io,https://grok.com,https://claude.ai,"
+        "https://chatgpt.com,https://chat.openai.com"
+    ]
+
+
+def test_empty_fallback_key_still_answers_missing_authorization() -> None:
+    """docker-compose passes PINBRIDGE_MCP_PINBRIDGE_API_KEY as "" when unset."""
+    from starlette.testclient import TestClient
+
+    from pinbridge_mcp.http import create_app
+
+    with TestClient(create_app(Settings(pinbridge_api_key="", enable_quota=False))) as client:
+        resp = client.post("/", json=_INITIALIZE)
+    assert resp.status_code == 401
+    assert resp.json()["error"].startswith("Missing Authorization")
+    assert "resource_metadata=" in resp.headers["www-authenticate"]

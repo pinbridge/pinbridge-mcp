@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, Literal, TypeVar
 from urllib.parse import urlparse
@@ -17,6 +18,8 @@ from .auth import get_current_api_key
 from .config import Settings, get_settings
 from .quota import QuotaClient
 from .service import PinBridgeService
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
@@ -436,6 +439,8 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
     # Derive allowed hosts from public_base_url so the SDK host-header check passes
     parsed = urlparse(settings.normalized_public_base_url)
     allowed_hosts = [parsed.netloc, "localhost", "127.0.0.1"]
+    allowed_origins = settings.allowed_origin_list
+    logger.info("allowed_origins_resolved origins=%s", ",".join(allowed_origins))
 
     mcp = FastMCP(
         "PinBridge",
@@ -445,7 +450,7 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         json_response=True,
         transport_security=TransportSecuritySettings(
             allowed_hosts=allowed_hosts,
-            allowed_origins=[settings.normalized_public_base_url],
+            allowed_origins=allowed_origins,
         ),
     )
 
