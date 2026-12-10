@@ -195,14 +195,17 @@ Run the ASGI app from `pinbridge_mcp.http:create_app` (the Docker `CMD` does thi
 
 Deploys run one at a time (`concurrency` group `pinbridge-mcp-production`); a running deploy is never cancelled.
 
-Settings the workflow reads (names only, no values in the repo):
+Settings the workflow reads (names only, no values in the repo). They use the same names as the main app's deploy (`aiokaizen/pinbridge_api` and `aiokaizen/pinbridge-admin-v2`, `.github/workflows/ci-cd.yml`), all on this repo's `PRODUCTION` environment:
 
 | Name | Kind | Holds |
 |---|---|---|
-| `DEPLOY_HOST` | repository or environment variable | arvps hostname or IP |
-| `DEPLOY_PORT` | repository or environment variable | SSH port (defaults to 22) |
-| `DEPLOY_USER` | repository or environment variable | SSH user on arvps that owns `/opt/pinbridge/mcp` and can run Docker |
-| `DEPLOY_SSH_KEY` | environment secret (`PRODUCTION`) | private key for that user |
+| `SERVER_SSH_HOST` | environment variable | arvps address |
+| `SERVER_SSH_PORT` | environment variable (optional) | SSH port, defaults to 22 |
+| `SERVER_SSH_USER` | environment secret | SSH user on arvps that can write `/opt/pinbridge/mcp` and run Docker |
+| `SERVER_SSH_PRIVATE_KEY` | environment secret | dedicated deploy key for that user (comment `github-actions pinbridge-mcp deploy`) |
+| `MCP_DEPLOY_PATH` | environment variable (optional) | checkout on arvps, defaults to `/opt/pinbridge/mcp` |
+| `MCP_HEALTHCHECK_URL` | environment variable (optional) | host health URL, defaults to `http://127.0.0.1:57289/healthz` |
+| `MCP_PUBLIC_HEALTHCHECK_URL` | environment variable (optional) | public health URL, defaults to `https://mcp.pinbridge.io/healthz` |
 
 Rolling back by hand, as before: `docker tag pinbridge-mcp:rollback-<timestamp> pinbridge-mcp:local && docker compose up -d --no-build mcp`.
 

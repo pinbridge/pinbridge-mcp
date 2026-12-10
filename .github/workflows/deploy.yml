@@ -66,27 +66,29 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Same GitHub environment as the main app's deploy, so it can reuse its
-    # secrets and protection rules. Confirm the name against the main app.
+    # Same environment name, SSH action and secret/variable names as the main
+    # app's deploy job (aiokaizen/pinbridge_api and pinbridge-admin-v2,
+    # .github/workflows/ci-cd.yml). Secrets and variables live on this repo's
+    # PRODUCTION environment.
     environment: PRODUCTION
     steps:
       - name: Deploy over SSH
         uses: appleboy/ssh-action@v1.2.2
         with:
-          host: ${{ vars.DEPLOY_HOST }}
-          port: ${{ vars.DEPLOY_PORT || 22 }}
-          username: ${{ vars.DEPLOY_USER }}
-          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          host: ${{ vars.SERVER_SSH_HOST }}
+          username: ${{ secrets.SERVER_SSH_USER }}
+          key: ${{ secrets.SERVER_SSH_PRIVATE_KEY }}
+          port: ${{ vars.SERVER_SSH_PORT || 22 }}
           command_timeout: 15m
-          envs: TARGET_SHA,DRY_RUN
+          envs: TARGET_SHA,DRY_RUN,DEPLOY_PATH,HEALTHCHECK_URL,PUBLIC_HEALTHCHECK_URL
           script: |
             set -euo pipefail
 
-            DEPLOY_DIR=/opt/pinbridge/mcp
+            DEPLOY_DIR="$DEPLOY_PATH"
             SERVICE=mcp
             CONTAINER=pinbridge_mcp
-            LOCAL_HEALTH_URL=http://127.0.0.1:57289/healthz
-            PUBLIC_HEALTH_URL=https://mcp.pinbridge.io/healthz
+            LOCAL_HEALTH_URL="$HEALTHCHECK_URL"
+            PUBLIC_HEALTH_URL="$PUBLIC_HEALTHCHECK_URL"
 
             cd "$DEPLOY_DIR"
 
@@ -170,3 +172,6 @@ jobs:
         env:
           TARGET_SHA: ${{ github.sha }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          DEPLOY_PATH: ${{ vars.MCP_DEPLOY_PATH || '/opt/pinbridge/mcp' }}
+          HEALTHCHECK_URL: ${{ vars.MCP_HEALTHCHECK_URL || 'http://127.0.0.1:57289/healthz' }}
+          PUBLIC_HEALTHCHECK_URL: ${{ vars.MCP_PUBLIC_HEALTHCHECK_URL || 'https://mcp.pinbridge.io/healthz' }}
