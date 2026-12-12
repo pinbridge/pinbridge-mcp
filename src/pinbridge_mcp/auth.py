@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import logging
+from collections import OrderedDict
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from time import monotonic
@@ -13,7 +16,14 @@ from pinbridge_sdk.errors import AuthenticationError
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
+from . import __version__
 from .config import Settings
+
+logger = logging.getLogger(__name__)
+
+# Successful verifications only. Keys are sha256 digests, never the raw secret,
+# and the map drops expired entries and the oldest entry past this size.
+_AUTH_CACHE_MAX = 1024
 
 _current_api_key: ContextVar[str | None] = ContextVar("pinbridge_mcp_api_key", default=None)
 
@@ -77,6 +87,19 @@ class _CacheEntry:
     plan: str = "free"
 
 
+def _cache_id(api_key: str) -> str:
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+
+
+def _settle_exception(
+    flight: asyncio.Future[tuple[bool, str | None, str]], error: BaseException
+) -> None:
+    if not flight.done():
+        flight.set_exception(error)
+    if flight.done() and not flight.cancelled():
+        flight.exception()
+
+
 class PinBridgeAPIKeyVerifier:
     """Validate incoming bearer tokens against the PinBridge API."""
 
@@ -88,59 +111,136 @@ class PinBridgeAPIKeyVerifier:
     ) -> None:
         self._settings = settings
         self._client_factory = client_factory
-        self._cache: dict[str, _CacheEntry] = {}
-        self._lock = asyncio.Lock()
+        self._cache: OrderedDict[str, _CacheEntry] = OrderedDict()
+        # Guards the cache and the in-flight map only. Upstream I/O stays outside it,
+        # and each key hash has its own flight so one slow login does not queue the rest.
+        self._coord = asyncio.Lock()
+        self._inflight: dict[str, asyncio.Future[tuple[bool, str | None, str]]] = {}
 
     async def verify(self, api_key: str) -> tuple[bool, str | None, str]:
         """Return (is_valid, rejection_reason, plan).
 
         Returns (True, None, plan_slug) on success.
         Returns (False, reason, "") on auth failure or insufficient plan.
+        Network and billing failures propagate so HTTP mode can answer 503.
         """
-        now = monotonic()
-        cached = self._cache.get(api_key)
-        if cached and cached.expires_at > now:
-            ok, reason = self._check_plan(cached.plan)
-            return ok, reason, cached.plan if ok else ""
+        if not isinstance(api_key, str) or not api_key.strip():
+            return False, "Invalid PinBridge API key", ""
 
-        async with self._lock:
-            cached = self._cache.get(api_key)
-            if cached and cached.expires_at > monotonic():
-                ok, reason = self._check_plan(cached.plan)
-                return ok, reason, cached.plan if ok else ""
+        cache_id = _cache_id(api_key)
+        async with self._coord:
+            cached = self._fresh(cache_id)
+            if cached is not None:
+                return self._decide(cached.plan)
+            flight = self._inflight.get(cache_id)
+            if flight is None:
+                flight = asyncio.get_running_loop().create_future()
+                self._inflight[cache_id] = flight
+                leader = True
+            else:
+                leader = False
 
-            client = self._client_factory(
-                base_url=self._settings.pinbridge_base_url,
-                api_key=api_key,
-                user_agent="pinbridge-mcp/0.1.0 verifier",
-            )
+        if not leader:
+            return await flight
+
+        outcome: tuple[bool, str | None, str] | None = None
+        error: BaseException | None = None
+        try:
+            plan = await self._fetch_plan(api_key)
+        except AuthenticationError:
+            outcome = (False, "Invalid PinBridge API key", "")
+        except Exception as exc:
+            error = exc
+        else:
             try:
-                await client.pinterest.list_accounts()
-                billing = await client.billing.status()
-                raw_plan = getattr(billing, "plan", "free") or "free"
-                plan = raw_plan.value if hasattr(raw_plan, "value") else str(raw_plan)
-            except AuthenticationError:
-                return False, "Invalid PinBridge API key", ""
-            finally:
-                await _aclose_client(client)
+                async with self._coord:
+                    self._remember(cache_id, plan)
+                outcome = self._decide(plan)
+            except Exception as exc:
+                error = exc
+        finally:
+            async with self._coord:
+                if self._inflight.get(cache_id) is flight:
+                    self._inflight.pop(cache_id, None)
+            if error is not None:
+                _settle_exception(flight, error)
+            elif outcome is not None and not flight.done():
+                flight.set_result(outcome)
+            elif not flight.done():
+                _settle_exception(
+                    flight, RuntimeError("PinBridge auth verification did not finish")
+                )
 
-            self._cache[api_key] = _CacheEntry(
-                expires_at=monotonic() + self._settings.auth_cache_ttl_seconds,
-                plan=plan,
+        if error is not None:
+            raise error
+        assert outcome is not None
+        return outcome
+
+    async def _fetch_plan(self, api_key: str) -> str:
+        client = self._client_factory(
+            base_url=self._settings.pinbridge_base_url,
+            api_key=api_key,
+            user_agent=f"pinbridge-mcp/{__version__} verifier",
+        )
+        try:
+            await client.pinterest.list_accounts()
+            billing = await client.billing.status()
+        finally:
+            await _aclose_client(client)
+        raw_plan = getattr(billing, "plan", None)
+        if raw_plan is None:
+            return ""
+        plan = raw_plan.value if hasattr(raw_plan, "value") else str(raw_plan)
+        return plan.strip().lower()
+
+    def _fresh(self, cache_id: str) -> _CacheEntry | None:
+        entry = self._cache.get(cache_id)
+        if entry is None:
+            return None
+        if entry.expires_at <= monotonic():
+            self._cache.pop(cache_id, None)
+            return None
+        self._cache.move_to_end(cache_id)
+        return entry
+
+    def _remember(self, cache_id: str, plan: str) -> None:
+        now = monotonic()
+        expired = [key for key, entry in self._cache.items() if entry.expires_at <= now]
+        for key in expired:
+            del self._cache[key]
+        self._cache[cache_id] = _CacheEntry(
+            expires_at=now + self._settings.auth_cache_ttl_seconds,
+            plan=plan,
+        )
+        self._cache.move_to_end(cache_id)
+        while len(self._cache) > _AUTH_CACHE_MAX:
+            self._cache.popitem(last=False)
+
+    def _decide(self, plan: str) -> tuple[bool, str | None, str]:
+        normalized = plan.strip().lower()
+        if normalized not in PLAN_RANK:
+            shown = plan.strip() or "unknown"
+            return (
+                False,
+                (
+                    f"Your workspace is on an unrecognized plan ({shown}). "
+                    "This MCP server cannot authorize it."
+                ),
+                "",
             )
-            ok, reason = self._check_plan(plan)
-            return ok, reason, plan if ok else ""
-
-    def _check_plan(self, plan: str) -> tuple[bool, str | None]:
         min_plan = self._settings.min_plan
-        if PLAN_RANK.get(plan, 0) < PLAN_RANK.get(min_plan, 0):
-            plan_display = PLAN_DISPLAY.get(plan, plan.capitalize())
+        if PLAN_RANK[normalized] < PLAN_RANK[min_plan]:
+            plan_display = PLAN_DISPLAY.get(normalized, normalized.capitalize())
             min_plan_display = PLAN_DISPLAY.get(min_plan, min_plan.capitalize())
-            return False, (
-                f"Your workspace is on the {plan_display} plan. "
-                f"This MCP server requires {min_plan_display} or higher."
+            return (
+                False,
+                (
+                    f"Your workspace is on the {plan_display} plan. "
+                    f"This MCP server requires {min_plan_display} or higher."
+                ),
+                "",
             )
-        return True, None
+        return True, None, normalized
 
 
 class APIKeyPassthroughMiddleware:
@@ -186,13 +286,10 @@ class APIKeyPassthroughMiddleware:
             return
 
         headers = Headers(scope=scope)
-        # `or None`: docker-compose passes an unset fallback key as "", which must not
-        # count as a key (it skipped the 401 "Missing Authorization" answer).
-        api_key = (
-            extract_bearer_token(headers.get("authorization"))
-            or self.settings.pinbridge_api_key
-            or None
-        )
+        # HTTP mode never falls back to PINBRIDGE_MCP_PINBRIDGE_API_KEY, including
+        # when docker-compose passes that unset fallback as "". The env value is
+        # the stdio process key; using it here would authorize anonymous callers.
+        api_key = extract_bearer_token(headers.get("authorization"))
         if api_key is None:
             response = JSONResponse(
                 {"error": "Missing Authorization: Bearer <PinBridge API key>"},
@@ -202,9 +299,17 @@ class APIKeyPassthroughMiddleware:
             await response(scope, receive, send)
             return
 
-        plan = "free"
         if self.settings.verify_incoming_api_keys:
-            is_valid, reason, plan = await self.verifier.verify(api_key)
+            try:
+                is_valid, reason, _plan = await self.verifier.verify(api_key)
+            except Exception as exc:
+                logger.warning("pinbridge_auth_upstream_unavailable error=%s", type(exc).__name__)
+                response = JSONResponse(
+                    {"error": "PinBridge is temporarily unavailable. Retry this request."},
+                    status_code=503,
+                )
+                await response(scope, receive, send)
+                return
             if not is_valid:
                 plan_gate = reason is not None and "plan" in reason.lower()
                 response = JSONResponse(
