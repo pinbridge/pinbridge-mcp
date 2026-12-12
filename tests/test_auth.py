@@ -229,3 +229,281 @@ def test_quota_client_relays_the_api_upgrade_message() -> None:
         assert url in reason
 
     asyncio.run(run())
+
+
+def _quota_status(status_code: int) -> tuple[bool, str | None]:
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from pinbridge_mcp.quota import QuotaClient
+
+    client = QuotaClient(base_url="https://api.pinbridge.io")
+    mock_resp = MagicMock()
+    mock_resp.status_code = status_code
+    mock_resp.json.return_value = {}
+    mock_client = AsyncMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client.get = AsyncMock(return_value=mock_resp)
+
+    async def run() -> tuple[bool, str | None]:
+        with patch("pinbridge_mcp.quota.httpx.AsyncClient", return_value=mock_client):
+            return await client.check_quota("pb_test_key")
+
+    return asyncio.run(run())
+
+
+def test_quota_client_fails_closed_on_auth_and_rate_limit() -> None:
+    for status in (401, 403, 429):
+        ok, reason = _quota_status(status)
+        assert ok is False
+        assert reason is not None
+        assert "quota" in reason
+
+
+def test_quota_client_fails_open_on_server_error() -> None:
+    for status in (500, 503):
+        ok, reason = _quota_status(status)
+        assert ok is True
+        assert reason is None
+
+
+def _middleware_app(settings: Settings, factory: type) -> Starlette:
+    app = Starlette(routes=[Route("/", endpoint=_echo_api_key)])
+    app.add_middleware(
+        APIKeyPassthroughMiddleware,
+        settings=settings,
+        verifier=PinBridgeAPIKeyVerifier(settings, client_factory=factory),
+    )
+    return app
+
+
+def _http_get(app: Starlette, headers: dict[str, str] | None = None) -> httpx.Response:
+    async def run() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            return await client.get("/", headers=headers)
+
+    return asyncio.run(run())
+
+
+def test_http_auth_does_not_fall_back_to_the_process_key() -> None:
+    built: list[str] = []
+
+    class Factory(_FakeClient):
+        def __init__(self, *args, **kwargs):
+            built.append(kwargs.get("api_key", ""))
+            super().__init__(*args, **kwargs)
+
+    settings = Settings(pinbridge_api_key="pb_server", verify_incoming_api_keys=True)
+    app = _middleware_app(settings, Factory)
+    missing = _http_get(app)
+    basic = _http_get(app, {"Authorization": "Basic c2VjcmV0"})
+    blank = _http_get(app, {"Authorization": "Bearer   "})
+    assert missing.status_code == 401
+    assert basic.status_code == 401
+    assert blank.status_code == 401
+    assert built == []
+
+    # Verification off still requires the caller's bearer. The process key stays unused.
+    open_settings = Settings(pinbridge_api_key="pb_server", verify_incoming_api_keys=False)
+    assert _http_get(_middleware_app(open_settings, Factory)).status_code == 401
+    assert built == []
+
+
+def test_verifier_rejects_an_empty_key_without_calling_upstream() -> None:
+    def factory(**kwargs: object) -> None:
+        raise AssertionError(kwargs)
+
+    verifier = PinBridgeAPIKeyVerifier(Settings(), client_factory=factory)
+
+    async def run() -> None:
+        for key in ("", "   "):
+            is_valid, reason, plan = await verifier.verify(key)
+            assert is_valid is False
+            assert reason == "Invalid PinBridge API key"
+            assert plan == ""
+
+    asyncio.run(run())
+
+
+def test_verifier_user_agent_uses_the_package_version() -> None:
+    from pinbridge_mcp import __version__
+
+    seen: list[str] = []
+
+    class Factory(_FakeClient):
+        def __init__(self, *args, **kwargs):
+            seen.append(kwargs["user_agent"])
+            super().__init__(*args, **kwargs)
+
+    verifier = PinBridgeAPIKeyVerifier(Settings(), client_factory=Factory)
+    asyncio.run(verifier.verify("pb_test_123"))
+    assert seen == [f"pinbridge-mcp/{__version__} verifier"]
+
+
+def test_verifier_hashes_keys_and_evicts_expired_and_overflow(monkeypatch) -> None:
+    import hashlib
+
+    from pinbridge_mcp import auth as auth_module
+
+    calls: list[str] = []
+
+    class Factory(_FakeClient):
+        def __init__(self, *args, **kwargs):
+            calls.append(kwargs["api_key"])
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(auth_module, "_AUTH_CACHE_MAX", 2)
+    settings = Settings(auth_cache_ttl_seconds=300)
+    verifier = PinBridgeAPIKeyVerifier(settings, client_factory=Factory)
+
+    async def run() -> None:
+        assert (await verifier.verify("pb_one"))[0] is True
+        assert (await verifier.verify("pb_two"))[0] is True
+        assert (await verifier.verify("pb_three"))[0] is True
+        assert "pb_one" not in verifier._cache
+        assert hashlib.sha256(b"pb_three").hexdigest() in verifier._cache
+        assert hashlib.sha256(b"pb_one").hexdigest() not in verifier._cache
+        assert len(verifier._cache) == 2
+        # The evicted key is verified again. A live key is not.
+        assert (await verifier.verify("pb_one"))[0] is True
+        assert (await verifier.verify("pb_three"))[0] is True
+        entry = verifier._cache[hashlib.sha256(b"pb_three").hexdigest()]
+        entry.expires_at = 0
+        assert (await verifier.verify("pb_three"))[0] is True
+
+    asyncio.run(run())
+    assert calls == ["pb_one", "pb_two", "pb_three", "pb_one", "pb_three"]
+
+
+def test_verifier_single_flight_is_per_key() -> None:
+    state = {"inflight": 0, "peak": 0, "calls": {}}
+
+    class Pinterest:
+        def __init__(self, api_key: str) -> None:
+            self._api_key = api_key
+
+        async def list_accounts(self) -> list[dict]:
+            state["inflight"] += 1
+            state["peak"] = max(state["peak"], state["inflight"])
+            state["calls"][self._api_key] = state["calls"].get(self._api_key, 0) + 1
+            await asyncio.sleep(0.05)
+            state["inflight"] -= 1
+            return []
+
+    class Factory:
+        def __init__(self, *args, api_key: str, **kwargs) -> None:
+            self.pinterest = Pinterest(api_key)
+            self.billing = _FakeBilling()
+
+        async def aclose(self) -> None:
+            return None
+
+    verifier = PinBridgeAPIKeyVerifier(Settings(), client_factory=Factory)
+
+    async def different_keys() -> None:
+        await asyncio.gather(verifier.verify("pb_a"), verifier.verify("pb_b"))
+
+    asyncio.run(different_keys())
+    assert state["peak"] == 2
+    assert state["calls"] == {"pb_a": 1, "pb_b": 1}
+
+    state["peak"] = 0
+    state["inflight"] = 0
+    same = PinBridgeAPIKeyVerifier(Settings(), client_factory=Factory)
+
+    async def same_key() -> None:
+        first, second = await asyncio.gather(same.verify("pb_same"), same.verify("pb_same"))
+        assert first[0] is True
+        assert second == first
+
+    asyncio.run(same_key())
+    assert state["calls"]["pb_same"] == 1
+    assert state["peak"] == 1
+
+
+def test_upstream_and_billing_failures_are_http_503() -> None:
+    class BrokenAccounts(_FakeClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+
+            async def list_accounts() -> list[dict]:
+                raise RuntimeError("network down")
+
+            self.pinterest.list_accounts = list_accounts
+
+    settings = Settings(pinbridge_api_key="pb_server")
+    response = _http_get(
+        _middleware_app(settings, BrokenAccounts),
+        {"Authorization": "Bearer pb_caller"},
+    )
+    assert response.status_code == 503
+    assert response.json()["error"].startswith("PinBridge is temporarily unavailable")
+
+    class BrokenBilling(_FakeClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+
+            async def status() -> _FakeBillingStatus:
+                raise RuntimeError("billing down")
+
+            self.billing.status = status
+
+    verifier = PinBridgeAPIKeyVerifier(settings, client_factory=BrokenBilling)
+
+    async def run() -> None:
+        with pytest.raises(RuntimeError, match="billing down"):
+            await verifier.verify("pb_caller")
+
+    import pytest
+
+    asyncio.run(run())
+    assert verifier._cache == {}
+    billing = _http_get(
+        _middleware_app(settings, BrokenBilling),
+        {"Authorization": "Bearer pb_caller"},
+    )
+    assert billing.status_code == 503
+
+
+def test_unknown_plan_is_rejected_and_min_plan_typos_fail_at_startup() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from pinbridge_mcp.auth import PLAN_RANK
+    from pinbridge_mcp.config import KNOWN_PLANS
+
+    assert set(PLAN_RANK) == set(KNOWN_PLANS)
+    with pytest.raises(ValidationError, match="min_plan"):
+        Settings(min_plan="proo")
+    assert Settings(min_plan=" Pro ").min_plan == "pro"
+
+    class ScaleBilling(_FakeBilling):
+        async def status(self) -> _FakeBillingStatus:
+            found = _FakeBillingStatus()
+            found.plan = "Scale"
+            return found
+
+    class Factory(_FakeClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.billing = ScaleBilling()
+
+    settings = Settings(min_plan="free")
+    verifier = PinBridgeAPIKeyVerifier(settings, client_factory=Factory)
+
+    async def run() -> None:
+        is_valid, reason, plan = await verifier.verify("pb_scale")
+        assert is_valid is False
+        assert reason is not None
+        assert "plan" in reason.lower()
+        assert "scale" in reason.lower()
+        assert plan == ""
+
+    asyncio.run(run())
+    response = _http_get(
+        _middleware_app(settings, Factory),
+        {"Authorization": "Bearer pb_scale"},
+    )
+    assert response.status_code == 403
+    assert "plan" in response.json()["error"].lower()

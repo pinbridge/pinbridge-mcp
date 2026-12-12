@@ -467,23 +467,27 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
     async def guarded(call: Callable[[], Awaitable[T]], *, counted: bool = True) -> T:
         """Run a service call and turn any failure into the client-facing message.
 
-        ``counted`` calls (every tool) spend one of the workspace's weekly
-        assistant requests: once they are used up the call fails with the
-        upgrade message instead of running. Resource reads pass counted=False.
-        Only requests made with a caller's key are counted (HTTP mode).
+        ``counted`` calls (every tool, including server_info) spend one of the
+        workspace's weekly assistant requests: once they are used up the call
+        fails with the upgrade message instead of running. Resource reads pass
+        counted=False. HTTP mode counts the caller's bearer key. Stdio has no
+        bearer, so it counts PINBRIDGE_MCP_PINBRIDGE_API_KEY when that is set.
+        A call that raises is not counted.
         """
-        api_key = get_current_api_key() if counted and quota is not None else None
+        api_key = None
+        if counted and quota is not None:
+            api_key = get_current_api_key() or settings.pinbridge_api_key or None
         if api_key is not None and quota is not None:
             within_quota, message = await quota.check_quota(api_key)
             if not within_quota:
                 raise ValueError(message)
         try:
-            return await call()
+            result = await call()
         except Exception as exc:
             raise ValueError(service.format_error(exc)) from exc
-        finally:
-            if api_key is not None and quota is not None:
-                quota.track_background(api_key)
+        if api_key is not None and quota is not None:
+            quota.track_background(api_key)
+        return result
 
     def tool(
         base: ToolAnnotations, title: str, *, meta: dict[str, Any] | None = None
@@ -564,7 +568,7 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         Returns server version, pinbridge_base_url, transport and whether write
         tools are enabled. Needs no PinBridge scope.
         """
-        return await service.server_info()
+        return await guarded(service.server_info)
 
     @tool(READ, "List Pinterest accounts")
     async def list_pinterest_accounts() -> dict:
