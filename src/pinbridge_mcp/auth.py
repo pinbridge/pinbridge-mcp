@@ -55,15 +55,17 @@ async def _aclose_client(client: Any) -> None:
 PLAN_RANK: dict[str, int] = {
     "playground": 0,
     "free": 0,
-    "starter": 1,
-    "growth": 2,
-    "pro": 3,
-    "enterprise": 4,
+    "explorer": 1,
+    "starter": 2,
+    "growth": 3,
+    "pro": 4,
+    "enterprise": 5,
 }
 
 PLAN_DISPLAY: dict[str, str] = {
     "free": "Playground",
     "playground": "Playground",
+    "explorer": "Explorer",
     "starter": "Starter",
     "growth": "Growth",
     "pro": "Pro",
