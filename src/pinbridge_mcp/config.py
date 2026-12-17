@@ -6,6 +6,7 @@ import re
 from functools import lru_cache
 from urllib.parse import urlsplit
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
@@ -13,6 +14,10 @@ logger = logging.getLogger(__name__)
 _DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _DNS_HOST = re.compile(rf"{_DNS_LABEL}(?:\.{_DNS_LABEL})*")
 _IPV4_HOST = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}")
+
+# Slugs the API reports and that PINBRIDGE_MCP_MIN_PLAN may name. A typo must fail
+# at startup rather than rank as the lowest plan and let every workspace through.
+KNOWN_PLANS = frozenset({"playground", "free", "starter", "growth", "pro", "enterprise"})
 
 
 class Settings(BaseSettings):
@@ -38,6 +43,17 @@ class Settings(BaseSettings):
     enable_write_tools: bool = False
     log_level: str = "INFO"
     min_plan: str = "free"
+
+    @field_validator("min_plan", mode="before")
+    @classmethod
+    def _known_min_plan(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("min_plan must be a plan name")
+        normalized = value.strip().lower()
+        if normalized not in KNOWN_PLANS:
+            allowed = ", ".join(sorted(KNOWN_PLANS))
+            raise ValueError(f"min_plan must be one of: {allowed}")
+        return normalized
 
     # Weekly assistant-request quota, counted per tool call through the API (db-backed)
     enable_quota: bool = True

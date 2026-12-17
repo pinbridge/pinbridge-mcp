@@ -14,6 +14,7 @@ import binascii
 import hashlib
 import ipaddress
 import logging
+import re
 import socket
 import time
 from collections import OrderedDict
@@ -22,9 +23,10 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 from uuid import uuid4
 
+import httpcore
 import httpx
 from pinbridge_sdk import AsyncPinbridgeClient
 from pinbridge_sdk.errors import APIError, AuthenticationError, NotFoundError, PinbridgeError
@@ -110,30 +112,193 @@ def _decode_base64(value: str) -> bytes:
         raise ValueError("content_base64 is not valid base64") from exc
 
 
-def _host_is_public(hostname: str) -> bool:
-    """Resolve a hostname and refuse anything that is not a globally routable address."""
+# One path segment. UUIDs, numeric board ids and the server's own id tokens fit.
+# Dots, slashes, query markers and whitespace do not, so a tool argument cannot
+# retarget another API route (get_pin("../api-keys")).
+_PATH_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_NAT64_PREFIXES = (
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+)
+
+
+def _path_id(value: str, name: str) -> str:
+    """Validate one URL path id and percent-encode it for the SDK URL builder.
+
+    The SDK interpolates path params with ``str.format`` and does not quote them,
+    so ``../`` is normalized by ``urljoin`` onto a different route. Reject that
+    before any client is opened. The allowed alphabet has nothing for ``quote``
+    to escape; quoting is a second barrier if a caller skips the pattern.
+    """
+    if not isinstance(value, str) or _PATH_ID.fullmatch(value) is None:
+        raise ValueError(
+            f"{name} must be a single id of letters, digits, '_' or '-' "
+            "(a UUID or a numeric board id). Slashes, dots, spaces and query "
+            "characters are not allowed."
+        )
+    return quote(value, safe="-_")
+
+
+def _optional_path_id(value: str | None, name: str) -> str | None:
+    if value is None:
+        return None
+    return _path_id(value, name)
+
+
+def _address_is_public(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        return _address_is_public(mapped)
+    if (
+        address.is_multicast
+        or address.is_unspecified
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_private
+        or address.is_reserved
+    ):
+        return False
+    if address.version == 6 and any(address in network for network in _NAT64_PREFIXES):
+        return False
+    return bool(address.is_global)
+
+
+def _resolve_public_ip(hostname: str) -> str | None:
+    """Return one validated global address, or None when any answer is unsafe.
+
+    The address comes from this lookup. Callers connect to it directly so a later
+    lookup cannot rebind the name onto a private address.
+    """
     try:
         infos = socket.getaddrinfo(hostname, None)
     except socket.gaierror:
-        return False
+        return None
     if not infos:
-        return False
+        return None
+    chosen: str | None = None
     for info in infos:
-        address = ipaddress.ip_address(info[4][0])
-        if not address.is_global:
-            return False
-    return True
+        raw = info[4][0]
+        if isinstance(raw, str) and "%" in raw:
+            raw = raw.split("%", 1)[0]
+        try:
+            address = ipaddress.ip_address(raw)
+        except ValueError:
+            return None
+        if not _address_is_public(address):
+            return None
+        if chosen is None:
+            chosen = str(address)
+    return chosen
 
 
-async def _check_public_url(url: str, field: str) -> None:
+def _host_is_public(hostname: str) -> bool:
+    """Resolve a hostname and refuse anything that is not a globally routable address."""
+    return _resolve_public_ip(hostname) is not None
+
+
+async def _check_public_url(url: str, field: str) -> str:
+    """Return the public IP this URL's connection must be pinned to."""
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError(f"{field} must be an http(s) URL")
-    if not await asyncio.to_thread(_host_is_public, parsed.hostname):
+    ip = await asyncio.to_thread(_resolve_public_ip, parsed.hostname)
+    if ip is None:
         raise ValueError(
             f"{field} must point at a public host; private, loopback and link-local "
             "addresses are refused"
         )
+    return ip
+
+
+def _pin_url(url: str, ip: str, pins: dict[str, str]) -> None:
+    """Map every host form httpx/httpcore may dial onto the validated IP."""
+    parsed = urlparse(url)
+    if parsed.hostname:
+        pins[parsed.hostname] = ip
+    try:
+        as_url = httpx.URL(url)
+    except httpx.InvalidURL:
+        return
+    if as_url.host:
+        pins[as_url.host] = ip
+    raw_host = as_url.raw_host.decode("ascii", "replace")
+    if raw_host:
+        pins[raw_host] = ip
+
+
+class _PinnedBackend(httpcore.AsyncNetworkBackend):
+    """Dial a pre-resolved IP while the request keeps the original host.
+
+    httpcore uses the URL host for the Host header and TLS SNI, and passes that
+    same host to ``connect_tcp``. Substituting the pinned IP here is the only
+    dial, so a second DNS answer cannot move the connection.
+    """
+
+    def __init__(self, pins: dict[str, str], inner: httpcore.AsyncNetworkBackend) -> None:
+        self._pins = pins
+        self._inner = inner
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        pinned = self._pins.get(host)
+        if pinned is None:
+            raise httpcore.ConnectError("Refusing a connection that was not pinned to a public IP")
+        return await self._inner.connect_tcp(
+            pinned,
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise httpcore.ConnectError("Public asset fetches do not use unix sockets")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+def _public_client(pins: dict[str, str]) -> httpx.AsyncClient:
+    """HTTP client for public asset fetches.
+
+    ``trust_env=False`` ignores HTTP(S)_PROXY so a proxy cannot see signed file
+    URLs or retarget the connection. Redirects stay off; each hop is checked.
+    """
+    transport = httpx.AsyncHTTPTransport(trust_env=False, retries=0)
+    transport._pool._network_backend = _PinnedBackend(pins, transport._pool._network_backend)
+    return httpx.AsyncClient(
+        transport=transport,
+        timeout=_ASSET_FETCH_TIMEOUT_SECONDS,
+        follow_redirects=False,
+        trust_env=False,
+    )
+
+
+async def _redirect_target_message(current: str, location: str | None, field: str) -> str:
+    """Describe a redirect without echoing a non-public Location."""
+    if not location:
+        return f"{field} redirects without a usable location"
+    absolute = urljoin(current, location)
+    parsed = urlparse(absolute)
+    host = parsed.hostname
+    if (
+        parsed.scheme in {"http", "https"}
+        and host
+        and await asyncio.to_thread(_resolve_public_ip, host)
+    ):
+        return f"{field} redirects; pass the final URL it redirects to ({absolute})"
+    return f"{field} redirects to a non-public host"
 
 
 async def _fetch_public_url(
@@ -141,25 +306,22 @@ async def _fetch_public_url(
 ) -> tuple[bytes, str | None]:
     """Download a public URL with SSRF and size guards.
 
-    Only http(s) and only globally routable hosts, checked again on every redirect
-    hop. ``source_url`` allows no redirects (the caller passes the final URL), and
-    redirect targets are never echoed for other fields because client file links
-    carry signatures. The body is streamed against the size ceiling instead of
-    being buffered first.
+    Only http(s) and only globally routable hosts. The TCP connection is pinned to
+    the address that passed that check, with the original host kept for Host and
+    TLS SNI. Every redirect hop is resolved and pinned again. ``source_url`` allows
+    no redirects. A non-public Location is never copied into the error.
     """
-    async with httpx.AsyncClient(
-        timeout=_ASSET_FETCH_TIMEOUT_SECONDS, follow_redirects=False
-    ) as fetcher:
+    pins: dict[str, str] = {}
+    async with _public_client(pins) as fetcher:
         for _hop in range(max_redirects + 1):
-            await _check_public_url(url, field)
+            ip = await _check_public_url(url, field)
+            pins.clear()
+            _pin_url(url, ip, pins)
             async with fetcher.stream("GET", url) as fetched:
                 if 300 <= fetched.status_code < 400:
                     location = fetched.headers.get("location")
                     if max_redirects == 0:
-                        raise ValueError(
-                            f"{field} redirects; pass the final URL it redirects to "
-                            f"({location or 'unknown'})"
-                        )
+                        raise ValueError(await _redirect_target_message(url, location, field))
                     if not location:
                         raise ValueError(f"{field} redirects without a location")
                     url = urljoin(url, location)
@@ -551,6 +713,7 @@ class PinBridgeService:
         }
 
     async def list_boards(self, account_id: str) -> list[dict[str, Any]]:
+        account_id = _path_id(account_id, "account_id")
         async with self.client() as client:
             boards = await client.pinterest.list_boards(account_id)
         return [_dump(board) for board in boards]
@@ -558,6 +721,8 @@ class PinBridgeService:
     async def check_board_access(
         self, *, account_id: str, board_id: str, fresh: bool = False
     ) -> dict[str, Any]:
+        account_id = _path_id(account_id, "account_id")
+        board_id = _path_id(board_id, "board_id")
         params: dict[str, Any] = {"account_id": account_id}
         if fresh:
             params["fresh"] = "true"
@@ -577,6 +742,7 @@ class PinBridgeService:
         terms: str | list[str],
         exact_match: bool = False,
     ) -> dict[str, Any]:
+        account_id = _path_id(account_id, "account_id")
         normalized_terms = _normalize_terms(terms)
         if not normalized_terms:
             raise ValueError("At least one non-empty term is required")
@@ -640,6 +806,7 @@ class PinBridgeService:
         self, asset_id: str, *, confirm: bool = False, workspace_id: str | None = None
     ) -> dict[str, Any]:
         """Delete an uploaded asset; without ``confirm`` the API refuses one pins still use."""
+        asset_id = _path_id(asset_id, "asset_id")
         async with self.client(workspace_id=workspace_id) as client:
             outcome = await client.assets.delete(asset_id, confirm=confirm)
         return {"asset_id": asset_id, **_dump(outcome)}
@@ -686,6 +853,7 @@ class PinBridgeService:
         detail: str = "inputs",
         workspace_id: str | None = None,
     ) -> dict[str, Any]:
+        template_id = _path_id(template_id, "template_id")
         params = {"gallery": "true"} if gallery else None
         try:
             async with self.client(workspace_id=workspace_id) as client:
@@ -719,6 +887,8 @@ class PinBridgeService:
         removed: bool | None = None,
         detail: str = "summary",
     ) -> dict[str, Any]:
+        account_id = _optional_path_id(account_id, "account_id")
+        board_id = _optional_path_id(board_id, "board_id")
         params = _clean(
             {
                 "limit": limit,
@@ -742,6 +912,7 @@ class PinBridgeService:
         return page
 
     async def get_pin(self, pin_id: str) -> dict[str, Any]:
+        pin_id = _path_id(pin_id, "pin_id")
         async with self.client() as client:
             response = await client.request(
                 "GET", "/v1/pins/{pin_id}", path_params={"pin_id": pin_id}
@@ -822,6 +993,11 @@ class PinBridgeService:
         template_version: int | None = None,
         template_inputs: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        account_id = _path_id(account_id, "account_id")
+        board_id = _path_id(board_id, "board_id")
+        asset_id = _optional_path_id(asset_id, "asset_id")
+        cover_image_asset_id = _optional_path_id(cover_image_asset_id, "cover_image_asset_id")
+        template_id = _optional_path_id(template_id, "template_id")
         payload = self._pin_payload(
             account_id=account_id,
             board_id=board_id,
@@ -864,6 +1040,15 @@ class PinBridgeService:
             for required in ("account_id", "board_id", "title"):
                 if not entry.get(required):
                     raise ValueError(f"pins[{index}] is missing required field '{required}'")
+            for id_field in (
+                "account_id",
+                "board_id",
+                "asset_id",
+                "cover_image_asset_id",
+                "template_id",
+            ):
+                if entry.get(id_field) is not None:
+                    entry[id_field] = _path_id(entry[id_field], f"pins[{index}].{id_field}")
             entry.setdefault("idempotency_key", uuid4().hex)
             entries.append(entry)
         drawn = [index for index, entry in enumerate(entries) if "template_inputs" in entry]
@@ -999,6 +1184,8 @@ class PinBridgeService:
         board_id: str | None = None,
         ai_disclosures: list[str] | None = None,
     ) -> dict[str, Any]:
+        pin_id = _path_id(pin_id, "pin_id")
+        board_id = _optional_path_id(board_id, "board_id")
         payload = _clean(
             {
                 "title": title,
@@ -1020,6 +1207,7 @@ class PinBridgeService:
     async def delete_pin(
         self, pin_id: str, *, delete_from_pinterest: bool = True
     ) -> dict[str, Any]:
+        pin_id = _path_id(pin_id, "pin_id")
         params = {"delete_from_pinterest": "true"} if delete_from_pinterest else None
         async with self.client() as client:
             response = await client.request(
@@ -1050,6 +1238,9 @@ class PinBridgeService:
     async def retry_pin(
         self, pin_id: str, *, board_id: str | None = None, account_id: str | None = None
     ) -> dict[str, Any]:
+        pin_id = _path_id(pin_id, "pin_id")
+        board_id = _optional_path_id(board_id, "board_id")
+        account_id = _optional_path_id(account_id, "account_id")
         overrides = _clean({"board_id": board_id, "account_id": account_id})
         async with self.client() as client:
             pin = await client.pins.retry(pin_id, overrides or None)
@@ -1065,6 +1256,7 @@ class PinBridgeService:
         source: str | None = None,
         include_daily: bool | None = None,
     ) -> dict[str, Any]:
+        pin_id = _path_id(pin_id, "pin_id")
         daily = None if include_daily is None else ("true" if include_daily else "false")
         params = _clean(
             {
@@ -1091,6 +1283,7 @@ class PinBridgeService:
         source: str | None = None,
         include_daily: bool | None = None,
     ) -> dict[str, Any]:
+        account_id = _path_id(account_id, "account_id")
         daily = None if include_daily is None else ("true" if include_daily else "false")
         params = _clean(
             {
@@ -1120,6 +1313,7 @@ class PinBridgeService:
         tz: str = "UTC",
         account_id: str | None = None,
     ) -> dict[str, Any]:
+        account_id = _optional_path_id(account_id, "account_id")
         # Offset-less timestamps are sent as-is: the API reads them in ``tz``.
         params = _clean(
             {
@@ -1190,6 +1384,7 @@ class PinBridgeService:
         is_enabled: bool | None = None,
         workspace_id: str | None = None,
     ) -> dict[str, Any]:
+        webhook_id = _path_id(webhook_id, "webhook_id")
         payload = _clean({"url": url, "secret": secret, "events": events, "is_enabled": is_enabled})
         if not payload:
             raise ValueError(
@@ -1202,6 +1397,7 @@ class PinBridgeService:
     async def delete_webhook(
         self, webhook_id: str, *, workspace_id: str | None = None
     ) -> dict[str, Any]:
+        webhook_id = _path_id(webhook_id, "webhook_id")
         async with self.client(workspace_id=workspace_id) as client:
             await client.webhooks.delete(webhook_id)
         return {"deleted": True, "webhook_id": webhook_id}
@@ -1214,6 +1410,7 @@ class PinBridgeService:
         return response.json()
 
     async def get_rate_meter(self, account_id: str) -> dict[str, Any]:
+        account_id = _path_id(account_id, "account_id")
         async with self.client() as client:
             rate_meter = await client.rate_meter.get(account_id)
         return _dump(rate_meter)
@@ -1239,6 +1436,11 @@ class PinBridgeService:
         template_version: int | None = None,
         template_inputs: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        account_id = _path_id(account_id, "account_id")
+        board_id = _path_id(board_id, "board_id")
+        asset_id = _optional_path_id(asset_id, "asset_id")
+        cover_image_asset_id = _optional_path_id(cover_image_asset_id, "cover_image_asset_id")
+        template_id = _optional_path_id(template_id, "template_id")
         return _clean(
             {
                 "account_id": account_id,
@@ -1321,6 +1523,8 @@ class PinBridgeService:
         q: str | None = None,
         sort: str | None = None,
     ) -> dict[str, Any]:
+        account_id = _optional_path_id(account_id, "account_id")
+        board_id = _optional_path_id(board_id, "board_id")
         params = _clean(
             {
                 "limit": limit,
@@ -1339,11 +1543,13 @@ class PinBridgeService:
         return _page(response, limit=limit, offset=offset)
 
     async def get_schedule(self, schedule_id: str) -> dict[str, Any]:
+        schedule_id = _path_id(schedule_id, "schedule_id")
         async with self.client() as client:
             schedule = await client.schedules.get(schedule_id)
         return _dump(schedule)
 
     async def cancel_schedule(self, schedule_id: str) -> dict[str, Any]:
+        schedule_id = _path_id(schedule_id, "schedule_id")
         async with self.client() as client:
             schedule = await client.schedules.cancel(schedule_id)
         return _dump(schedule)
@@ -1364,6 +1570,10 @@ class PinBridgeService:
         cover_image_asset_id: str | None = None,
         ai_disclosures: list[str] | None = None,
     ) -> dict[str, Any]:
+        schedule_id = _path_id(schedule_id, "schedule_id")
+        board_id = _optional_path_id(board_id, "board_id")
+        asset_id = _optional_path_id(asset_id, "asset_id")
+        cover_image_asset_id = _optional_path_id(cover_image_asset_id, "cover_image_asset_id")
         payload = _clean(
             {
                 "run_at": _parse_iso_datetime(run_at, "run_at").isoformat() if run_at else None,
@@ -1393,11 +1603,13 @@ class PinBridgeService:
         return response.json()
 
     async def retry_schedule(self, schedule_id: str) -> dict[str, Any]:
+        schedule_id = _path_id(schedule_id, "schedule_id")
         async with self.client() as client:
             schedule = await client.schedules.retry(schedule_id)
         return _dump(schedule)
 
     async def delete_schedule(self, schedule_id: str) -> dict[str, Any]:
+        schedule_id = _path_id(schedule_id, "schedule_id")
         async with self.client() as client:
             await client.schedules.delete(schedule_id)
         return {"deleted": True, "schedule_id": schedule_id}
@@ -1412,6 +1624,7 @@ class PinBridgeService:
         description: str | None = None,
         privacy: str | None = None,
     ) -> dict[str, Any]:
+        account_id = _path_id(account_id, "account_id")
         payload = _clean(
             {"account_id": account_id, "name": name, "description": description, "privacy": privacy}
         )
@@ -1428,6 +1641,8 @@ class PinBridgeService:
         description: str | None = None,
         privacy: str | None = None,
     ) -> dict[str, Any]:
+        board_id = _path_id(board_id, "board_id")
+        account_id = _path_id(account_id, "account_id")
         payload = _clean(
             {
                 "account_id": account_id,
@@ -1448,6 +1663,8 @@ class PinBridgeService:
         return response.json()
 
     async def delete_board(self, board_id: str, *, account_id: str) -> dict[str, Any]:
+        board_id = _path_id(board_id, "board_id")
+        account_id = _path_id(account_id, "account_id")
         async with self.client() as client:
             await client.pinterest.delete_board(board_id, account_id=account_id)
         return {"deleted": True, "board_id": board_id}

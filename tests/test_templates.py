@@ -362,7 +362,9 @@ def test_batch_marks_entries_past_the_time_budget_not_sent(
 
 
 def _tools() -> dict[str, Any]:
-    mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local", enable_write_tools=True))
+    mcp = create_mcp_server(
+        Settings(pinbridge_api_key="pb_local", enable_write_tools=True, enable_quota=False)
+    )
     return {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
 
 
@@ -377,7 +379,9 @@ def test_no_template_tools_or_fields_are_offered() -> None:
 
 
 def test_instructions_and_prompt_say_nothing_of_templates() -> None:
-    mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local", enable_write_tools=True))
+    mcp = create_mcp_server(
+        Settings(pinbridge_api_key="pb_local", enable_write_tools=True, enable_quota=False)
+    )
     assert "template" not in (mcp.instructions or "").lower()
     rendered = asyncio.run(mcp.get_prompt("publish_pin", {}))
     assert "template" not in rendered.messages[0].content.text.lower()

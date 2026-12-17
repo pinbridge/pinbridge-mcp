@@ -24,9 +24,10 @@ class QuotaClient:
     adds one to the count. The handshake, tool listing and resource reads are
     never counted or blocked.
 
-    If the API is unreachable, quota checks are skipped (fail open) and
-    tracking is best-effort. This keeps the MCP usable even if the API
-    has a hiccup.
+    If the API is unreachable or returns a server error, quota checks are skipped
+    (fail open) and tracking is best-effort, so a hiccup does not take the MCP
+    down. HTTP 401, 403 and 429 are refused: those are an answer about this key,
+    not an outage.
     """
 
     def __init__(
@@ -42,6 +43,9 @@ class QuotaClient:
         self._timeout = timeout
         # The key's workspace, for the link this client builds itself.
         self._workspace_of = workspace_of
+        # Hold background track tasks until they finish so a failing tool cannot
+        # leave an unreferenced task, and a successful one is not collected early.
+        self._background: set[asyncio.Task[None]] = set()
 
     def _headers(self, api_key: str) -> dict[str, str]:
         return {
@@ -74,25 +78,33 @@ class QuotaClient:
     async def check_quota(self, api_key: str) -> tuple[bool, str | None]:
         """Check whether the workspace has quota remaining.
 
-        Returns (True, None) if quota is available or check fails open.
-        Returns (False, message) once it is used up; the message carries the
-        upgrade link.
+        Returns (True, None) if quota is available, or the quota API is unreachable
+        or returns a server error (fail open).
+        Returns (False, message) when the quota is used up, or the quota API
+        answers 401, 403 or 429.
         """
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
+            async with httpx.AsyncClient(timeout=self._timeout, trust_env=False) as client:
                 resp = await client.get(
                     f"{self._base_url}/v1/mcp/quota",
                     headers=self._headers(api_key),
                 )
-            if resp.status_code == 200:
-                data: dict[str, Any] = resp.json()
-                if data.get("quota_exhausted"):
-                    return False, await self._exhausted_message(api_key, data)
-            else:
-                logger.warning("mcp_quota_check_unexpected_status status=%s", resp.status_code)
         except Exception as exc:
-            logger.warning("mcp_quota_check_failed_open error=%s", exc)
+            logger.warning("mcp_quota_check_failed_open error=%s", type(exc).__name__)
+            return True, None
 
+        if resp.status_code == 200:
+            data: dict[str, Any] = resp.json()
+            if data.get("quota_exhausted"):
+                return False, await self._exhausted_message(api_key, data)
+            return True, None
+        if resp.status_code in {401, 403, 429}:
+            logger.warning("mcp_quota_check_rejected status=%s", resp.status_code)
+            return False, (
+                "PinBridge refused the weekly quota check for this API key. "
+                "Confirm the key is valid, or retry after the limit resets."
+            )
+        logger.warning("mcp_quota_check_failed_open status=%s", resp.status_code)
         return True, None
 
     async def track(self, api_key: str) -> None:
@@ -110,4 +122,6 @@ class QuotaClient:
 
     def track_background(self, api_key: str) -> None:
         """Schedule track() as a background task (non-blocking)."""
-        asyncio.ensure_future(self.track(api_key))
+        task = asyncio.ensure_future(self.track(api_key))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)

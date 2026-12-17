@@ -772,7 +772,7 @@ def _install_fetcher(monkeypatch, response, seen: list[str]):
 
 def test_upload_asset_from_public_source_url(monkeypatch) -> None:
     service = _service()
-    monkeypatch.setattr("pinbridge_mcp.service._host_is_public", lambda host: True)
+    monkeypatch.setattr("pinbridge_mcp.service._resolve_public_ip", lambda host: "1.1.1.1")
     seen: list[str] = []
     _install_fetcher(monkeypatch, _StreamedResponse(), seen)
 
@@ -799,7 +799,7 @@ def test_upload_asset_refuses_private_hosts_schemes_and_redirects(monkeypatch) -
     with pytest.raises(ValueError, match="http\\(s\\)"):
         asyncio.run(service.upload_asset(filename="x.png", source_url="file:///etc/passwd"))
 
-    monkeypatch.setattr("pinbridge_mcp.service._host_is_public", lambda host: True)
+    monkeypatch.setattr("pinbridge_mcp.service._resolve_public_ip", lambda host: "1.1.1.1")
     _install_fetcher(
         monkeypatch, _StreamedResponse(status_code=302, headers={"location": "https://z"}), seen
     )
@@ -831,11 +831,13 @@ def test_upload_asset_from_a_client_file_link_follows_checked_redirects(monkeypa
     service = _service()
     checked: list[str] = []
 
-    def fake_is_public(host: str) -> bool:
+    def fake_is_public(host: str) -> str | None:
         checked.append(host)
-        return host != "metadata.internal"
+        if host == "metadata.internal":
+            return None
+        return "1.1.1.1"
 
-    monkeypatch.setattr("pinbridge_mcp.service._host_is_public", fake_is_public)
+    monkeypatch.setattr("pinbridge_mcp.service._resolve_public_ip", fake_is_public)
     seen: list[str] = []
     _install_fetcher_sequence(
         monkeypatch,
@@ -881,7 +883,7 @@ def test_upload_asset_enforces_size_ceiling_while_streaming(monkeypatch) -> None
     from pinbridge_mcp import service as service_module
 
     service = _service()
-    monkeypatch.setattr("pinbridge_mcp.service._host_is_public", lambda host: True)
+    monkeypatch.setattr("pinbridge_mcp.service._resolve_public_ip", lambda host: "1.1.1.1")
     monkeypatch.setattr(service_module, "_MAX_ASSET_BYTES", 10)
     seen: list[str] = []
     _install_fetcher(monkeypatch, _StreamedResponse(headers={"content-length": "11"}), seen)
@@ -1501,3 +1503,168 @@ def test_workspace_required_tells_the_assistant_which_argument_to_pass() -> None
     assert "Call list_workspaces" in text
     assert "workspace_id" in text
     assert "header" not in text
+
+
+def test_path_ids_cannot_retarget_other_routes() -> None:
+    """The audit repros must fail before any SDK client is opened."""
+    service = _service()
+    opened = len(_FakeClient.instances)
+    attacks: list[tuple[str, tuple, dict]] = [
+        ("get_pin", ("../api-keys",), {}),
+        ("delete_pin", ("../pinterest/accounts/acct_123",), {}),
+        ("delete_webhook", ("../pins/pin_9",), {}),
+        ("get_pin", ("..%2Fapi-keys",), {}),
+        ("get_pin", ("",), {}),
+        ("get_pin", (" ",), {}),
+        ("get_pin", ("pin id",), {}),
+        ("get_pin", ("pin?x=1",), {}),
+        ("get_pin", ("pin#frag",), {}),
+        ("get_template", ("../templates",), {}),
+        ("delete_asset", ("../pins/pin_9",), {}),
+        ("check_board_access", (), {"account_id": "acct_1", "board_id": "123/../x"}),
+        ("update_board", ("../x",), {"account_id": "acct_1", "name": "Renamed"}),
+        ("get_account_analytics", ("../api-keys",), {}),
+    ]
+    for name, args, kwargs in attacks:
+        with pytest.raises(ValueError, match="single id"):
+            asyncio.run(getattr(service, name)(*args, **kwargs))
+    assert len(_FakeClient.instances) == opened
+
+    pin_id = "11111111-1111-4111-8111-111111111111"
+
+    async def allowed() -> None:
+        pin = await service.get_pin("pin_1")
+        assert pin["id"] == "pin_1"
+        await service.get_pin(pin_id)
+        await service.delete_pin(pin_id)
+        await service.check_board_access(account_id="acct_1", board_id="12345")
+
+    start = len(_FakeClient.instances)
+    asyncio.run(allowed())
+    assert _FakeClient.instances[start].requests[-1]["path_params"] == {"pin_id": "pin_1"}
+    assert _FakeClient.instances[start + 1].requests[-1]["path_params"] == {"pin_id": pin_id}
+    deleted = _FakeClient.instances[start + 2].requests[0]
+    assert deleted["path"] == "/v1/pins/{pin_id}"
+    assert deleted["path_params"] == {"pin_id": pin_id}
+    board = _FakeClient.instances[start + 3].requests[0]
+    assert board["path_params"] == {"board_id": "12345"}
+
+
+def test_host_is_public_rejects_nat64_multicast_and_mapped_loopback(monkeypatch) -> None:
+    from pinbridge_mcp.service import _host_is_public
+
+    table = {
+        "nat64.example": "64:ff9b::a9fe:a9fe",
+        "nat64-local.example": "64:ff9b:1::a9fe:a9fe",
+        "multicast.example": "224.0.0.1",
+        "mapped.example": "::ffff:127.0.0.1",
+        "public.example": "93.184.216.34",
+    }
+
+    def fake_getaddrinfo(host, port):
+        return [(None, None, None, None, (table[host], 0))]
+
+    monkeypatch.setattr("pinbridge_mcp.service.socket.getaddrinfo", fake_getaddrinfo)
+    assert _host_is_public("nat64.example") is False
+    assert _host_is_public("nat64-local.example") is False
+    assert _host_is_public("multicast.example") is False
+    assert _host_is_public("mapped.example") is False
+    assert _host_is_public("public.example") is True
+
+
+def test_asset_fetch_pins_the_validated_ip_and_hides_private_redirects(monkeypatch) -> None:
+    """A name that rebinds to loopback on the second lookup must still dial the first IP."""
+    import httpcore
+    import httpx
+    from httpcore._backends.anyio import AnyIOBackend
+
+    from pinbridge_mcp import service as service_module
+
+    service = _service()
+    monkeypatch.setattr(service_module, "_ASSET_FETCH_TIMEOUT_SECONDS", 2.0)
+    seen: dict[str, object] = {}
+    lookups: list[str] = []
+
+    def fake_getaddrinfo(host, port):
+        lookups.append(host)
+        if host != "rebind.test":
+            raise AssertionError(host)
+        ip = "1.1.1.1" if lookups.count("rebind.test") == 1 else "127.0.0.1"
+        return [(None, None, None, None, (ip, 0))]
+
+    class _CaptureStream(httpcore.AsyncNetworkStream):
+        def __init__(self) -> None:
+            self._sent = bytearray()
+            self._read = False
+
+        async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+            self._sent.extend(buffer)
+            seen["request"] = bytes(self._sent)
+
+        async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+            if self._read:
+                return b""
+            self._read = True
+            return b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+
+        async def aclose(self) -> None:
+            return None
+
+        async def start_tls(
+            self,
+            ssl_context: object,
+            server_hostname: str | None = None,
+            timeout: float | None = None,
+        ) -> httpcore.AsyncNetworkStream:
+            seen["sni"] = server_hostname
+            return self
+
+    async def spy_connect(self, host, port, timeout=None, local_address=None, socket_options=None):
+        seen.setdefault("connects", []).append(host)
+        return _CaptureStream()
+
+    real_client_init = httpx.AsyncClient.__init__
+    real_transport_init = httpx.AsyncHTTPTransport.__init__
+
+    def spy_client_init(self, *args, **kwargs):
+        seen["client_trust_env"] = kwargs.get("trust_env", "missing")
+        return real_client_init(self, *args, **kwargs)
+
+    def spy_transport_init(self, *args, **kwargs):
+        seen["transport_trust_env"] = kwargs.get("trust_env", "missing")
+        return real_transport_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(service_module.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(AnyIOBackend, "connect_tcp", spy_connect)
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", spy_client_init)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "__init__", spy_transport_init)
+
+    asset = asyncio.run(
+        service.upload_asset(filename="hero.jpg", source_url="https://rebind.test/secret")
+    )
+    assert asset["id"] == "asset_1"
+    assert seen["connects"] == ["1.1.1.1"]
+    assert seen["sni"] == "rebind.test"
+    assert b"host: rebind.test" in bytes(seen["request"]).lower()
+    assert lookups == ["rebind.test"]
+    assert seen["client_trust_env"] is False
+    assert seen["transport_trust_env"] is False
+    uploaded = _FakeClient.instances[-1].assets.uploads[0]
+    assert uploaded[1] == b"OK"
+
+    def resolve_cdn_only(host: str) -> str | None:
+        if host == "cdn.example.com":
+            return "1.1.1.1"
+        return None
+
+    monkeypatch.setattr(service_module, "_resolve_public_ip", resolve_cdn_only)
+    private = "http://127.0.0.1/latest/meta-data"
+    _install_fetcher(
+        monkeypatch,
+        _StreamedResponse(status_code=302, headers={"location": private}),
+        [],
+    )
+    with pytest.raises(ValueError, match="non-public host") as err:
+        asyncio.run(service.upload_asset(filename="x.png", source_url="https://cdn.example.com/a"))
+    assert "127.0.0.1" not in str(err.value)
+    assert "meta-data" not in str(err.value)
