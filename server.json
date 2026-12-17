@@ -1,9 +1,15 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.pinbridge/pinbridge",
-  "description": "Publish and schedule Pinterest pins from any MCP client. Token refresh and retries handled.",
-  "version": "1.9.2",
-  "websiteUrl": "https://www.pinbridge.io",
+  "title": "PinBridge: Pinterest MCP Server",
+  "description": "Pinterest MCP server to publish, schedule, edit and measure Pinterest pins from any MCP client.",
+  "version": "1.9.3",
+  "websiteUrl": "https://www.pinbridge.io/mcp/",
+  "repository": {
+    "url": "https://github.com/pinbridge/pinbridge-mcp",
+    "source": "github",
+    "id": "1377245148"
+  },
   "remotes": [
     {
       "type": "streamable-http",
@@ -11,7 +17,7 @@
       "headers": [
         {
           "name": "Authorization",
-          "description": "Optional. OAuth-capable clients (such as Claude) connect via the server's built-in OAuth flow with no header. Otherwise, pass a PinBridge API key as 'Bearer pb_<64 hex characters>'. Create one in the dashboard at https://app.pinbridge.io (the free Playground plan works).",
+          "description": "Optional. OAuth-capable clients (such as Claude) connect via the server's built-in OAuth flow with no header. Otherwise, pass a PinBridge API key as 'Bearer pb_<64 hex characters>'. Create one in the dashboard at https://app.pinbridge.io. Every plan starts with a 7-day free trial.",
           "isRequired": false,
           "isSecret": true
         }
