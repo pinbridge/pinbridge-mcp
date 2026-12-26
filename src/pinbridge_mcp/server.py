@@ -783,7 +783,13 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         for comments and reactions. They read 0 on every daily row, since
         Pinterest does not report them per day. A pin deleted on Pinterest is answered from stored
         history with removed_from_pinterest_at set, and fails with
-        pin_removed_on_pinterest when none is stored. Fails with not_found for
+        pin_removed_on_pinterest when none is stored. When Pinterest has
+        hidden or suspended the pin's account, restriction_status is hidden
+        or suspended (null otherwise) and the answer always comes from stored
+        history, whatever source asks for: the figures stop at data_as_of, a
+        metric PinBridge does not store is null, and a pin with no stored
+        history gets empty daily rows and null totals. Tell the user the
+        figures are frozen since that date. Fails with not_found for
         an unknown pin and with pin_not_published for a pin that has not
         published yet; sandbox pins return zeroed metrics.
         """
@@ -816,9 +822,15 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         Returns account_id, start_date, end_date, provider_mode, totals,
         daily rows (empty with include_daily=false; pass that when the totals
         are enough), and source (stored or live) with data_as_of for stored
-        reads. Fails with not_found for an unknown account and with
-        token_expired / scope_missing when the Pinterest connection needs a
-        reconnect.
+        reads. When Pinterest has hidden or suspended the account,
+        restriction_status is hidden or suspended (null otherwise) and the
+        answer always comes from stored history, whatever source asks for:
+        the figures stop at data_as_of, a metric PinBridge does not store is
+        null, and an account with no stored history gets empty daily rows and
+        null totals.
+        Tell the user the figures are frozen since that date. Fails with
+        not_found for an unknown account and with token_expired /
+        scope_missing when the Pinterest connection needs a reconnect.
         """
         return await guarded(
             lambda: service.get_account_analytics(
