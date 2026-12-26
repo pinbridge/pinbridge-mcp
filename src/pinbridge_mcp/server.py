@@ -788,8 +788,8 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         or suspended (null otherwise) and the answer always comes from stored
         history, whatever source asks for: the figures stop at data_as_of, a
         metric PinBridge does not store is null, and a pin with no stored
-        history gets empty daily rows. Tell the user the figures are frozen
-        since that date. Fails with not_found for
+        history gets empty daily rows and null totals. Tell the user the
+        figures are frozen since that date. Fails with not_found for
         an unknown pin and with pin_not_published for a pin that has not
         published yet; sandbox pins return zeroed metrics.
         """
@@ -826,7 +826,8 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
         restriction_status is hidden or suspended (null otherwise) and the
         answer always comes from stored history, whatever source asks for:
         the figures stop at data_as_of, a metric PinBridge does not store is
-        null, and an account with no stored history gets empty daily rows.
+        null, and an account with no stored history gets empty daily rows and
+        null totals.
         Tell the user the figures are frozen since that date. Fails with
         not_found for an unknown account and with token_expired /
         scope_missing when the Pinterest connection needs a reconnect.
