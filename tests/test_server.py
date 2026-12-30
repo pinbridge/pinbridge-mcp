@@ -207,7 +207,7 @@ def test_update_webhook_fields_are_all_optional() -> None:
 
 
 def test_instructions_state_account_linking_is_dashboard_only() -> None:
-    mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local"))
+    mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local", enable_quota=False))
     assert "dashboard-only" in (mcp.instructions or "")
 
 
@@ -250,7 +250,7 @@ def test_dashboard_summary_tool_is_read_only_with_optional_range() -> None:
 
 
 def test_resources_and_prompt_are_registered() -> None:
-    mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local"))
+    mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local", enable_quota=False))
     resources = asyncio.run(mcp.list_resources())
     templates = asyncio.run(mcp.list_resource_templates())
     prompts = asyncio.run(mcp.list_prompts())
@@ -272,7 +272,7 @@ def test_resources_and_prompt_are_registered() -> None:
 
 
 def test_instructions_describe_the_workflow_and_error_contract() -> None:
-    mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local"))
+    mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local", enable_quota=False))
     assert "publish_pin" in (mcp.instructions or "")
     assert "rate_limited" in (mcp.instructions or "")
     assert "check_board_access" in (mcp.instructions or "")
@@ -321,7 +321,9 @@ def test_upload_asset_downloads_a_chatgpt_file(monkeypatch) -> None:
         return {"id": "asset_1"}
 
     monkeypatch.setattr("pinbridge_mcp.service.PinBridgeService.upload_asset", fake_upload_asset)
-    mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local", enable_write_tools=True))
+    mcp = create_mcp_server(
+        Settings(pinbridge_api_key="pb_local", enable_write_tools=True, enable_quota=False)
+    )
     chat_file = {
         "download_url": "https://files.example.com/file_1?sig=abc",
         "file_id": "file_1",
@@ -358,7 +360,9 @@ def test_create_pin_tools_drop_related_terms_from_older_clients(monkeypatch) -> 
 
     monkeypatch.setattr("pinbridge_mcp.service.PinBridgeService.create_pin", fake_create)
     monkeypatch.setattr("pinbridge_mcp.service.PinBridgeService.create_pins_batch", fake_create)
-    mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local", enable_write_tools=True))
+    mcp = create_mcp_server(
+        Settings(pinbridge_api_key="pb_local", enable_write_tools=True, enable_quota=False)
+    )
 
     # A client holding the older tool schema still sends it.
     pin = {
@@ -396,7 +400,9 @@ def test_schedule_tools_take_alt_text_like_create_pin(monkeypatch) -> None:
     monkeypatch.setattr(
         "pinbridge_mcp.service.PinBridgeService.update_schedule", fake_update_schedule
     )
-    mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local", enable_write_tools=True))
+    mcp = create_mcp_server(
+        Settings(pinbridge_api_key="pb_local", enable_write_tools=True, enable_quota=False)
+    )
     asyncio.run(
         mcp.call_tool(
             "create_schedule",
@@ -426,14 +432,17 @@ def test_list_pins_returns_the_page_as_structured_content(monkeypatch) -> None:
         return page
 
     monkeypatch.setattr("pinbridge_mcp.service.PinBridgeService.list_pins", fake_list_pins)
-    mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local"))
+    mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local", enable_quota=False))
     content, structured = asyncio.run(mcp.call_tool("list_pins", {"offset": 20}))
     assert structured == page
     assert '"total": 41' in content[0].text
 
 
 def test_instructions_explain_paging_and_counting() -> None:
-    instructions = create_mcp_server(Settings(pinbridge_api_key="pb_local")).instructions or ""
+    instructions = (
+        create_mcp_server(Settings(pinbridge_api_key="pb_local", enable_quota=False)).instructions
+        or ""
+    )
     assert "has_more" in instructions
     assert "limit=1" in instructions
 
@@ -511,8 +520,82 @@ def test_resource_reads_do_not_spend_the_quota(monkeypatch) -> None:
     assert checked == [] and tracked == []
 
 
+def test_server_info_and_stdio_spend_the_weekly_quota(monkeypatch) -> None:
+    from pinbridge_mcp.auth import bind_current_api_key, reset_current_api_key
+
+    mcp, checked, tracked = _quota_server(monkeypatch, exhausted=False)
+    token = bind_current_api_key("pb_caller")
+    try:
+        asyncio.run(mcp.call_tool("server_info", {}))
+    finally:
+        reset_current_api_key(token)
+    assert checked == ["pb_caller"]
+    assert tracked == ["pb_caller"]
+
+    checked.clear()
+    tracked.clear()
+    stdio = create_mcp_server(Settings(pinbridge_api_key="pb_stdio", enable_quota=True))
+    asyncio.run(stdio.call_tool("list_pinterest_accounts", {}))
+    assert checked == ["pb_stdio"]
+    assert tracked == ["pb_stdio"]
+
+
+def test_failed_tool_call_does_not_track_quota(monkeypatch) -> None:
+    from mcp import types
+
+    from pinbridge_mcp.auth import bind_current_api_key, reset_current_api_key
+
+    async def boom(self):  # noqa: ANN001, ANN202
+        raise RuntimeError("upstream down")
+
+    mcp, checked, tracked = _quota_server(monkeypatch, exhausted=False)
+    monkeypatch.setattr("pinbridge_mcp.service.PinBridgeService.list_pinterest_accounts", boom)
+    handler = mcp._mcp_server.request_handlers[types.CallToolRequest]
+    request = types.CallToolRequest(
+        method="tools/call",
+        params=types.CallToolRequestParams(name="list_pinterest_accounts", arguments={}),
+    )
+    token = bind_current_api_key("pb_caller")
+    try:
+        result = asyncio.run(handler(request)).root
+    finally:
+        reset_current_api_key(token)
+    assert result.isError is True
+    assert checked == ["pb_caller"]
+    assert tracked == []
+
+
+def test_track_background_holds_the_task_until_it_finishes(monkeypatch) -> None:
+    from pinbridge_mcp.quota import QuotaClient
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_track(self, api_key):  # noqa: ANN001, ANN202
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(QuotaClient, "track", fake_track)
+    client = QuotaClient(base_url="https://api.pinbridge.io")
+
+    async def run() -> None:
+        client.track_background("pb_caller")
+        await started.wait()
+        assert len(client._background) == 1
+        task = next(iter(client._background))
+        release.set()
+        await task
+        await asyncio.sleep(0)
+        assert client._background == set()
+
+    asyncio.run(run())
+
+
 def test_instructions_cover_plan_limits_and_the_connect_step() -> None:
-    instructions = create_mcp_server(Settings(pinbridge_api_key="pb_local")).instructions or ""
+    instructions = (
+        create_mcp_server(Settings(pinbridge_api_key="pb_local", enable_quota=False)).instructions
+        or ""
+    )
     assert "when it resets" in instructions
     assert "connect_url" in instructions
     assert "pinterest_not_connected" in instructions
@@ -544,7 +627,9 @@ def test_tool_texts_stay_within_directory_review_rules() -> None:
 
 
 def test_prompts_and_resources_stay_within_directory_review_rules() -> None:
-    mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local", enable_write_tools=True))
+    mcp = create_mcp_server(
+        Settings(pinbridge_api_key="pb_local", enable_write_tools=True, enable_quota=False)
+    )
     texts = [mcp.instructions or ""]
     texts += [p.description or "" for p in asyncio.run(mcp.list_prompts())]
     texts += [r.description or "" for r in asyncio.run(mcp.list_resources())]
@@ -554,7 +639,10 @@ def test_prompts_and_resources_stay_within_directory_review_rules() -> None:
 
 def test_instructions_stay_within_directory_review_rules() -> None:
     """OpenAI holds server instructions that are long, restate tools, or sell plans."""
-    instructions = create_mcp_server(Settings(pinbridge_api_key="pb_local")).instructions or ""
+    instructions = (
+        create_mcp_server(Settings(pinbridge_api_key="pb_local", enable_quota=False)).instructions
+        or ""
+    )
     assert len(instructions) <= 2000
     # The call order has to sit in the first 512 characters.
     for name in ("list_pinterest_accounts", "list_boards", "upload_asset", "create_schedule"):
@@ -593,7 +681,9 @@ def test_write_tools_take_ai_disclosures_with_pinterest_values(monkeypatch) -> N
         "pinbridge_mcp.service.PinBridgeService.update_schedule", fake_update_schedule
     )
     monkeypatch.setattr("pinbridge_mcp.service.PinBridgeService.create_pins_batch", fake_batch)
-    mcp = create_mcp_server(Settings(pinbridge_api_key="pb_local", enable_write_tools=True))
+    mcp = create_mcp_server(
+        Settings(pinbridge_api_key="pb_local", enable_write_tools=True, enable_quota=False)
+    )
 
     pin = {
         "account_id": "acct_1",
