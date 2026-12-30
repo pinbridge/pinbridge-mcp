@@ -8,6 +8,8 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from pinbridge_mcp.auth import (
+    PLAN_DISPLAY,
+    PLAN_RANK,
     APIKeyPassthroughMiddleware,
     PinBridgeAPIKeyVerifier,
     extract_bearer_token,
@@ -49,6 +51,58 @@ class _FakeClient:
 
     async def aclose(self) -> None:
         return None
+
+
+def test_explorer_plan_is_recognized_between_free_and_starter() -> None:
+    assert "explorer" in PLAN_RANK
+    assert "explorer" in PLAN_DISPLAY
+    assert PLAN_RANK["playground"] == PLAN_RANK["free"]
+    assert PLAN_RANK["free"] < PLAN_RANK["explorer"] < PLAN_RANK["starter"]
+    assert PLAN_RANK["starter"] < PLAN_RANK["growth"] < PLAN_RANK["pro"] < PLAN_RANK["enterprise"]
+    assert PLAN_DISPLAY["explorer"] == "Explorer"
+
+
+def test_explorer_subscriber_passes_plan_gate_below_starter() -> None:
+    class _ExplorerBillingStatus:
+        plan = "explorer"
+
+    class _ExplorerBilling:
+        async def status(self) -> _ExplorerBillingStatus:
+            return _ExplorerBillingStatus()
+
+    class ExplorerClient(_FakeClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.billing = _ExplorerBilling()
+
+    async def run() -> None:
+        allowed = PinBridgeAPIKeyVerifier(Settings(min_plan="free"), client_factory=ExplorerClient)
+        is_valid, reason, plan = await allowed.verify("pb_explorer")
+        assert is_valid is True
+        assert reason is None
+        assert plan == "explorer"
+
+        same_tier = PinBridgeAPIKeyVerifier(
+            Settings(min_plan="explorer"),
+            client_factory=ExplorerClient,
+        )
+        is_valid, reason, plan = await same_tier.verify("pb_explorer_same")
+        assert is_valid is True
+        assert reason is None
+        assert plan == "explorer"
+
+        starter_gate = PinBridgeAPIKeyVerifier(
+            Settings(min_plan="starter"),
+            client_factory=ExplorerClient,
+        )
+        is_valid, reason, plan = await starter_gate.verify("pb_explorer_starter")
+        assert is_valid is False
+        assert plan == ""
+        assert reason == (
+            "Your workspace is on the Explorer plan. This MCP server requires Starter or higher."
+        )
+
+    asyncio.run(run())
 
 
 def test_extract_bearer_token() -> None:

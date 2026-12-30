@@ -485,14 +485,14 @@ files = [
 
 [[package]]
 name = "pinbridge-sdk"
-version = "1.11.0"
+version = "1.13.0"
 description = "Official Python SDK for the PinBridge API"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "pinbridge_sdk-1.11.0-py3-none-any.whl", hash = "sha256:6569a99b5b380c54ad43aa633449f1faecfab0c487368881237523ca85d392cf"},
-    {file = "pinbridge_sdk-1.11.0.tar.gz", hash = "sha256:4df40b35f2bff3d90ad8eb375b4df05daf89bcfed19b27ab969587a4b2499d97"},
+    {file = "pinbridge_sdk-1.13.0-py3-none-any.whl", hash = "sha256:7d657b5eae4c5e24d3750f164c942173c8b544c07bcf03d547c10028edb4f701"},
+    {file = "pinbridge_sdk-1.13.0.tar.gz", hash = "sha256:05f9ea2771984bc6fe815018864467ebc1157ee30fd2a312e5265758e2dcede9"},
 ]
 
 [package.dependencies]
@@ -1156,4 +1156,4 @@ standard = ["colorama (>=0.4) ; sys_platform == \"win32\"", "httptools (>=0.6.3)
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.12"
-content-hash = "feed2b12a8841c28a4361d8cf1bfd6a4fc6847cd83a2b00eadac63775b0ba25f"
+content-hash = "4d317ddcd998a29d55b070f8fd0f06bd21790ca91382346c28bdc5fe8afd3fc7"

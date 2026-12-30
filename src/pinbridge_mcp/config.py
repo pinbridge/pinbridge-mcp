@@ -17,7 +17,9 @@ _IPV4_HOST = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}")
 
 # Slugs the API reports and that PINBRIDGE_MCP_MIN_PLAN may name. A typo must fail
 # at startup rather than rank as the lowest plan and let every workspace through.
-KNOWN_PLANS = frozenset({"playground", "free", "starter", "growth", "pro", "enterprise"})
+KNOWN_PLANS = frozenset(
+    {"playground", "free", "explorer", "starter", "growth", "pro", "enterprise"}
+)
 
 
 class Settings(BaseSettings):
